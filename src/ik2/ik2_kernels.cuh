@@ -94,6 +94,68 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
                     int D, int Tq, int qpos0, float qk_scale, float v_inv_scale, const float* bias, int extent,
                     int window, const float* sink, float* out, int o_ld, float* scratch, size_t scratch_floats,
                     int n_split, cudaStream_t s);
+/// ---- a 4-bit K / V cache (IK2_KV=q4; the idea and the 576-byte row are PolyStrata's `--kv q4_0`).
+/// A head's 128 values are four blocks of 32: four FP16 block scales, then 64 bytes of codes - value i's nibble in
+/// byte i / 2, the low one for an even i - and value = (code - 8) * its block's scale.  72 bytes a head (kKvQ4Head),
+/// against 128 for FP8 and 256 for FP16; a row of KV heads is KV * 72 bytes.  The scale is the block's value of
+/// largest magnitude over -8, as ggml's Q4_0, so that value is kept exactly (to FP16).  D must be 128.
+struct kvq4 {
+    uint8_t b;
+};
+constexpr int kKvQ4Head = 72;
+/// bytes of a cache row of KD = KV * 128 values
+constexpr size_t kvq4_row_bytes(int KD) { return (size_t) (KD / 128) * kKvQ4Head; }
+/// a head's 128 values <-> its 72 bytes on the host (the tests' reference; the device writes the same bytes)
+void kvq4_encode_host(const float* x, uint8_t* head);
+void kvq4_decode_host(const uint8_t* head, float* x);
+/// prep_qkv_r_fp8 writing a 4-bit cache (no K / V scales: the blocks carry their own)
+void prep_qkv_r_q4(float* q, const float* q_clip, const float* k_in, kvq4* kc, const float* v_in, kvq4* vc, float* r,
+                   const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip, float rel_clip,
+                   float eps, const int* pos, float alpha, float n_floor, int pos0, int kv_cap, cudaStream_t s);
+/// attn_decode_f16 / attn_multi_f16 / attn_flash_f16 reading a 4-bit cache
+void attn_decode_q4(const float* q, const float* r, const float* sink, const kvq4* kc, const kvq4* vc, int kv_cap,
+                    int H, int Hkv, int D, int k0, int nk, int qpos, float qk_scale, const float* proj, int d_rel,
+                    int extent, int window, float* scratch, float* out, cudaStream_t s);
+void attn_multi_q4(const float* q, const float* r, const float* sink, const kvq4* kc, const kvq4* vc, int kv_cap,
+                   int nq, int H, int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj, int d_rel,
+                   int extent, int window, float* scratch, float* out, cudaStream_t s);
+void attn_flash_q4(const uint16_t* q16, int q_ld, const kvq4* kc, const kvq4* vc, int kv_cap, int H, int KV, int D,
+                   int Tq, int qpos0, float qk_scale, const float* bias, int extent, int window, const float* sink,
+                   float* out, int o_ld, float* scratch, size_t scratch_floats, int n_split, cudaStream_t s);
+/// rows k0 .. k0 + nk - 1 of a 4-bit cache as FP16 [nk][KD] (either output may be null)
+void unpack_kv_q4_to_f16(const kvq4* kc, const kvq4* vc, int kv_cap, int k0, int nk, int KD, uint16_t* k_out16,
+                         uint16_t* v_out16, cudaStream_t s);
+/// ---- a 2-bit K / V cache (IK2_KV=q2): an experiment, not expected to pass the accuracy gate.
+/// A head's 128 values are rotated first (a Hadamard transform over the head, orthonormal and its own inverse: a
+/// rotated query against a rotated key is the same product, and the attention's output is rotated back once), then
+/// kept as four blocks of 32: four FP16 block scales, then 32 bytes of codes, value i's two bits in byte i / 4 from
+/// its low bits up.  value = (code - 1.5) * scale, the scale the block's RMS (close to the best step for 4 levels of
+/// a Gaussian).  40 bytes a head (kKvQ2Head).
+struct kvq2 {
+    uint8_t b;
+};
+constexpr int kKvQ2Head = 40;
+constexpr size_t kvq2_row_bytes(int KD) { return (size_t) (KD / 128) * kKvQ2Head; }
+/// x [128] rotated in place on the host; a rotated head <-> its 40 bytes
+void fwht128_host(float* x);
+void kvq2_encode_host(const float* x_rot, uint8_t* head);
+void kvq2_decode_host(const uint8_t* head, float* x_rot);
+/// x [n][128]: each row rotated in place (the attention's output back from the cache's rotation)
+void fwht128(float* x, size_t n, cudaStream_t s);
+/// prep_qkv_r_q4 writing a 2-bit cache: K and V rotated, and the queries q left rotated for the readers
+void prep_qkv_r_q2(float* q, const float* q_clip, const float* k_in, kvq2* kc, const float* v_in, kvq2* vc, float* r,
+                   const float* r_clip, int T, int H, int KV, int D, int d_rel, float qk_clip, float rel_clip,
+                   float eps, const int* pos, float alpha, float n_floor, int pos0, int kv_cap, cudaStream_t s);
+/// the readers, as the 4-bit cache's: q rotated (prep_qkv_r_q2's), out in the rotation (fwht128 turns it back)
+void attn_decode_q2(const float* q, const float* r, const float* sink, const kvq2* kc, const kvq2* vc, int kv_cap,
+                    int H, int Hkv, int D, int k0, int nk, int qpos, float qk_scale, const float* proj, int d_rel,
+                    int extent, int window, float* scratch, float* out, cudaStream_t s);
+void attn_multi_q2(const float* q, const float* r, const float* sink, const kvq2* kc, const kvq2* vc, int kv_cap,
+                   int nq, int H, int Hkv, int k0, int nk, int qpos0, float qk_scale, const float* proj, int d_rel,
+                   int extent, int window, float* scratch, float* out, cudaStream_t s);
+void attn_flash_q2(const uint16_t* q16, int q_ld, const kvq2* kc, const kvq2* vc, int kv_cap, int H, int KV, int D,
+                   int Tq, int qpos0, float qk_scale, const float* bias, int extent, int window, const float* sink,
+                   float* out, int o_ld, float* scratch, size_t scratch_floats, int n_split, cudaStream_t s);
 /// a split count for attn_flash_f16: Tq queries x H heads against up to nk keys on n_sm SMs
 int attn_flash_splits(int Tq, int H, int nk, int n_sm);
 
@@ -405,6 +467,12 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 /// ggml type ids of the blocks these decode.
 constexpr int kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ3_XXS = 18, kIQ4_XS = 23, kNVFP4 = 40;
+/// ... and those of unsloth's lowest quants (UD-IQ1_S .. UD-IQ3_XXS of Inkling-2-Mini): the experts' gate | up in
+/// IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S, their down - rows of F values, not whole 256-value blocks for Mini's F = 1152 -
+/// in Q2_0 (64 values a block), MXFP4 or IQ4_NL (32), and Q4_K among the dense weights.  Decoded a 32-value
+/// sub-block at a time by the generic products (no tensor-core kernels of their own).
+constexpr int kQ4_K = 12, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ1_M = 29, kMXFP4 = 39,
+              kQ2_0 = 42;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);

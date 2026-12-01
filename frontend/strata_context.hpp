@@ -34,6 +34,8 @@ struct strata_context {
     bool load(common_params & params, std::string & err);
     // --picture-cache: how many pictures' encoded rows are kept for the turns that resend them (0: none); before load()
     void set_picture_cache(size_t entries, size_t bytes);
+    // --mmproj-swap: the GPU encoder (a worker process) only while pictures arrive, in VRAM the expert cache gives up
+    void set_mmproj_swap(const std::string & worker_exe, const std::string & vocab_gguf, int mib, int idle_s);
 
     // Stop the task loop and wake pending HTTP readers before joining the HTTP thread.
     void start_loop();
