@@ -1,0 +1,26 @@
+[
+ {
+  "id": "end06",
+  "kind": "endgame",
+  "fen": "1q6/8/8/2K5/1P2k3/8/8/8",
+  "pieces": 4,
+  "is3d": 0,
+  "orientation": "white"
+ },
+ {
+  "id": "mid01",
+  "kind": "middlegame",
+  "fen": "1n3rk1/5ppp/2ppq3/8/1N2P3/4Q3/1PP2PPP/r1KR3R",
+  "pieces": 21,
+  "is3d": 0,
+  "orientation": "white"
+ },
+ {
+  "id": "mid33",
+  "kind": "middlegame",
+  "fen": "r3r1k1/1bb2p1p/p5p1/3q4/7Q/3BBP2/PPP3PP/R3R1K1",
+  "pieces": 22,
+  "is3d": 1,
+  "orientation": "white"
+ }
+]

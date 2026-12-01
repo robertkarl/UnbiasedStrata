@@ -84,3 +84,48 @@ python3 bench/inkling/metal_parity.py --oracle /path/to/reference/strata-inkling
 For CUDA images, apply `maya-oracle-image.patch` to a separate Maya checkout. It exposes the server’s existing image-row loader to the diagnostic CLI. Encode `shapes.png` with each projector and pass `--maya-image-engine`, `--maya-picture` and `--strata-picture` to `parity.py`. The text comparison uses the unchanged Maya CLI and its single-token forced-decode path.
 
 For the Metal oracle, apply `strata-oracle-dump.patch` to a separate v0.2.19 checkout and build `engine/src/inkling2` in Release mode. The released Metal runner has workspace for 64 output rows. Its original `--dump-ref` asks for hundreds in one call and leaves some output rows zero. The diagnostic patch sends up to 64 rows per call to the unchanged upstream backend. On a separate 64-position check the fork matched the shipped macOS executable byte for byte. The speed comparisons use the unmodified release executable.
+
+## Unsloth's low quants on CUDA, 2026-11-23
+
+`strata-ik2` reads Unsloth's UD-IQ1_S, UD-IQ1_M, UD-IQ2_XXS, UD-Q2_K_XL and UD-IQ3_XXS files in the `inkling2` layout (`Old_Support/` in the Hugging Face repository). Their experts hold gate and up in IQ1_S, IQ2_XXS, IQ2_XS or IQ2_S and down in Q2_0, NVFP4, MXFP4 or IQ4_NL. Mini's expert width is 1,152, which is not a whole number of 256-value blocks, so down takes 64- or 32-value blocks. Some dense weights are Q4_K. The engine decodes these types a 32-value sub-block at a time in its generic products. They have no tensor-core kernels.
+
+`ik2_quants_ggml_test` compares every decoded type with the linked ggml's own dequantizer. Host values, device F32 values and device FP16 values matched bit for bit on random blocks and on 2 MB samples from the start, middle and end of every tensor of the five files. Scaled expert values peak near 3,300, inside FP16.
+
+```sh
+build/src/ik2/ik2_quants_ggml_test --mb 2 /models/Old_Support/Inkling-2-Mini-UD-IQ1_M.gguf
+```
+
+The reference for whole-model parity is mainline llama.cpp `c212d25` on the CPU, reading the same quant in the `inkling2_loop` layout. The prompt is a 43-token chat rendering of a Python palindrome question with thinking effort 0. llama.cpp generates 192 tokens greedily and both engines are then scored on those tokens, over all 200,058 vocabulary entries. KL is llama.cpp-to-engine in nats. UD-Q4_K_XL, which the engine already ran, gives the size of the arithmetic difference between the two engines.
+
+| Weights | KV | Top-1 agreement | Mean KL | Median KL | Max KL | llama.cpp PPL | Engine PPL | Greedy tokens in common |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| UD-Q4_K_XL | FP16 | 191/192 | 0.00053 | 0.0000015 | 0.012 | 1.0855 | 1.0892 | 192 |
+| UD-Q4_K_XL | FP8 | 190/192 | 0.00149 | 0.0000021 | 0.056 | 1.0855 | 1.0921 | 192 |
+| UD-IQ3_XXS | FP16 | 192/192 | 0.00144 | 0.0000039 | 0.029 | 1.1178 | 1.1169 | 143 |
+| UD-Q2_K_XL | FP16 | 190/192 | 0.00215 | 0.000026 | 0.068 | 1.1715 | 1.1676 | 177 |
+| UD-Q2_K_XL | FP8 | 190/192 | 0.00277 | 0.000037 | 0.040 | 1.1715 | 1.1711 | 11 |
+| UD-IQ2_XXS | FP16 | 191/192 | 0.00240 | 0.000076 | 0.040 | 1.2079 | 1.2126 | 22 |
+| UD-IQ1_M | FP16 | 189/192 | 0.00132 | 0.000017 | 0.045 | 1.1363 | 1.1358 | 0 |
+| UD-IQ1_M | FP8 | 189/192 | 0.00388 | 0.000036 | 0.112 | 1.1363 | 1.1421 | 98 |
+| UD-IQ1_S | FP16 | 190/192 | 0.00222 | 0.000032 | 0.037 | 1.1580 | 1.1562 | 78 |
+
+The low quants sit two to five times above UD-Q4_K_XL in mean KL. They are also more sensitive to a fixed perturbation: switching the engine's own cache from FP16 to FP8 moves its logits by a mean KL of 0.0018 on UD-Q4_K_XL, 0.0034 on UD-IQ1_M and 0.0039 on UD-Q2_K_XL. Every top-1 miss is a near tie in the reference, and a free greedy run leaves llama.cpp's at the first such tie. For UD-IQ1_M that is the first token, where three candidates lie within 0.25 logits. Feeding the UD-IQ1_M prompt a token at a time (`--chunk 1`, exact weights instead of FP16 rows) gives the same picture: 191/192 and mean KL 0.00117. With every expert in VRAM (`--cache-gb 8`) it is 188/192 and 0.00120.
+
+```sh
+g++ -O2 -std=c++17 -I $LLAMA/include -I $LLAMA/ggml/include bench/inkling/llama_ref.cpp \
+    -L $LLAMA/build/bin -lllama -Wl,-rpath,$LLAMA/build/bin -o llama_ref
+python3 bench/inkling/llama_parity.py --strata build/bin/strata-ik2 --ref ./llama_ref \
+    --model /models/Old_Support/Inkling-2-Mini-UD-IQ1_M.gguf --ref-model /models/Inkling-2-Mini-UD-IQ1_M.gguf \
+    --prompt chat.ids --gen 192 --ctx 2048 --cache-gb 3 --kv f16
+```
+
+Speed on an RTX 4090 that two other engines were sharing, FP8 KV, context 8,192, a 2,048-token prompt and 200 generated tokens, one cold run each:
+
+| Weights | `--cache-gb` | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|
+| UD-IQ1_M | 2 | 598 | 32.2 |
+| UD-IQ1_M | 4 | 729 | 64.2 |
+| UD-IQ1_M | 8 (every expert in VRAM) | 277 | 97.8 |
+| UD-Q4_K_XL | 4 | 403 | 15.2 |
+
+The resident token path stays off for these files even with every expert in VRAM. It needs each fused dense matrix kept as the file's blocks, and these files mix Q8_0 with Q6_K, Q5_K and Q4_K inside a layer's fused projections. The 8 GiB run read its experts from the mapped file on first use, which is where its prefill time went.

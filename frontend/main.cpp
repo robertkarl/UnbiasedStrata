@@ -57,6 +57,12 @@ void usage() {
         "                         handed to the engine (Qwen or Inkling); on the CPU (--threads N) unless --mmproj-gpu\n"
         "  --mmproj-gpu           encode on the card: about 1 GB of VRAM plus work buffers, taken before the engine\n"
         "                         sizes its expert cache only if the encoder loads first; for cards with room\n"
+        "  --mmproj-swap WORKER   encode pictures on the card only while they arrive: the engine's expert cache gives up\n"
+        "                         VRAM for WORKER (strata-vision-worker, frontend/vision_worker.cpp) and takes it back\n"
+        "                         when no picture has come for a while. Needs --mmproj and --mmproj-swap-vocab\n"
+        "  --mmproj-swap-vocab F  a GGUF of the model whose vocabulary the worker's llama.cpp reads\n"
+        "  --mmproj-swap-mib N    the VRAM the cache gives up (default 1280)\n"
+        "  --mmproj-swap-idle S   seconds without a picture before the cache takes it back (default 120)\n"
         "  --picture-cache N      keep the encoded rows of the last N pictures (default 64, up to 1 GiB) so a chat\n"
         "                         that resends its pictures every turn encodes each once; 0 turns it off\n"
         "  --                     everything after it is passed to the engine; --serve is added\n"
@@ -104,6 +110,8 @@ int main(int argc, char ** argv) {
     std::vector<char *> llama_argv;
     bool mmproj_gpu = false; // the vision encoder on the card: only where the engine leaves room (a 48 GB card)
     long picture_cache = 64; // --picture-cache N: encoded pictures kept for the turns that resend them
+    std::string swap_worker, swap_vocab; // --mmproj-swap: the GPU encoder in a worker, in VRAM the expert cache lends
+    long swap_mib = 1280, swap_idle = 120;
     llama_argv.push_back(argv[0]);
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -124,6 +132,15 @@ int main(int argc, char ** argv) {
         }
         if (a == "--mmproj-gpu") {
             mmproj_gpu = true;
+            continue;
+        }
+        if (a == "--mmproj-swap" || a == "--mmproj-swap-vocab" || a == "--mmproj-swap-mib" || a == "--mmproj-swap-idle") {
+            if (i + 1 >= argc) { usage(); return 2; }
+            const std::string v = argv[++i];
+            if (a == "--mmproj-swap") swap_worker = v;
+            else if (a == "--mmproj-swap-vocab") swap_vocab = v;
+            else if (a == "--mmproj-swap-mib") swap_mib = std::strtol(v.c_str(), nullptr, 10);
+            else swap_idle = std::strtol(v.c_str(), nullptr, 10);
             continue;
         }
         if (a == "--picture-cache") {
@@ -173,6 +190,15 @@ int main(int argc, char ** argv) {
 
     strata_context ctx_server;
     ctx_server.set_picture_cache((size_t) picture_cache, (size_t) 1 << 30);
+    if (!swap_worker.empty()) {
+        if (params.mmproj.path.empty() || swap_vocab.empty() || !file_exists(swap_worker) || ::access(swap_vocab.c_str(), R_OK) != 0 ||
+            swap_mib < 256 || swap_idle < 1) {
+            std::fprintf(stderr, "unbiased-strata: --mmproj-swap needs --mmproj, an executable worker, --mmproj-swap-vocab FILE, "
+                                 "--mmproj-swap-mib >= 256 and --mmproj-swap-idle >= 1\n");
+            return 2;
+        }
+        ctx_server.set_mmproj_swap(swap_worker, swap_vocab, (int) swap_mib, (int) swap_idle);
+    }
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
         SRV_ERR("%s", "failed to initialize HTTP server\n");

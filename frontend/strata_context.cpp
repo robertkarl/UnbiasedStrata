@@ -39,6 +39,8 @@
 #include <set>
 #include <chrono>
 #include <thread>
+#include <deque>
+#include <map>
 #include <unistd.h>
 
 using strata_frontend::Engine;
@@ -198,6 +200,26 @@ struct strata_context_impl {
     bool                  p_mmproj_gpu = false;
     strata_frontend::PictureCache pictures; // encoded rows per picture (--picture-cache N; 64 pictures, 1 GiB)
 
+    // --mmproj-swap: the encoder on the GPU only while pictures arrive. The first picture that is not in the picture
+    // cache makes the engine give back swap_mib of its expert cache (CACHE <MiB>) and starts the worker
+    // (vision_worker.cpp, the encoder with CUDA in its own process) in that VRAM; swap_idle_s after the last encoded
+    // picture the worker is stopped and the cache takes the VRAM back (CACHE 0). mctx, the CPU encoder, still
+    // prepares every picture (its id, rows and grid) and encodes it when the worker cannot.
+    std::string              swap_worker;           // the worker's executable; empty: no swap
+    std::string              swap_vocab;            // a GGUF whose vocabulary the worker's llama.cpp reads
+    std::string              swap_mmproj;
+    int                      swap_mib = 1280;
+    int                      swap_idle_s = 120;
+    int                      swap_max_tokens = 0, swap_min_tokens = 0; // what mctx was given: the same rows from both
+    std::unique_ptr<Engine>  worker;                // queue thread only
+    bool                     swap_refused = false;  // the engine cannot resize its cache: the CPU from now on
+    std::atomic<bool>        swap_is_up{false};
+    std::atomic<int64_t>     swap_last_ms{0};
+    std::thread              swap_timer;
+    mutable std::mutex                        raw_m; // the pictures as sent, by mtmd's id, until their rows are cached
+    mutable std::map<std::string, raw_buffer> raw;
+    mutable std::deque<std::string>           raw_order;
+
     // the texts of the vocabulary's control tokens and marker-like added tokens: inside a message they are text
     // (literals.hpp, USTRAT-14)
     strata_frontend::Literals literals;
@@ -291,6 +313,9 @@ struct strata_context_impl {
     // mirrors update_slots in server-context.cpp: called by the queue after each round of tasks
     void update_slots() {
         if (!slot.active()) {
+            if (worker && Engine::now_ms() - swap_last_ms.load() >= (int64_t) swap_idle_s * 1000) {
+                swap_down("no picture for " + std::to_string(swap_idle_s) + " s");
+            }
             return;
         }
         // keep the loop coming back while a request runs
@@ -478,7 +503,7 @@ struct strata_context_impl {
                                 proj_width, want, p.mmproj.path.c_str());
             return false;
         }
-        const bool inkling = std::string_view(arch) == "inkling2";
+        const bool inkling = std::string_view(arch) == "inkling2" || std::string_view(arch) == "inkling2_loop";
         if (inkling != (projector_type == "inkling2v")) {
             err = "the vision projector type " + projector_type + " does not match the model architecture " + arch;
             return false;
@@ -527,6 +552,13 @@ struct strata_context_impl {
         vision_width = proj_width;
         image_pad_id = pad[0];
         p_mmproj_gpu = p.mmproj_use_gpu;
+        swap_mmproj     = p.mmproj.path;
+        swap_max_tokens = cp.image_max_tokens;
+        swap_min_tokens = p.image_min_tokens > 0 ? p.image_min_tokens : 0;
+        if (!swap_worker.empty()) {
+            LOG_INF("vision swap: pictures are encoded on the GPU by %s, in %d MiB the expert cache gives up while they arrive "
+                    "(given back after %d s without one)\n", swap_worker.c_str(), swap_mib, swap_idle_s);
+        }
         LOG_INF("vision: %s, rows of %d, encoder on the %s (%d CPU threads), at most %d rows a picture, image_pad=%d\n",
                 p.mmproj.path.c_str(), vision_width, cp.use_gpu ? "GPU" : "CPU", cp.n_threads, cp.image_max_tokens, image_pad_id);
         LOG_INF("vision: the rows of the last %zu pictures (%zu MiB at most) are kept for the turns that resend them\n",
@@ -638,13 +670,183 @@ struct strata_context_impl {
         }
         const auto t0 = std::chrono::steady_clock::now();
         strata_frontend::PictureRows rows;
-        if (!encode_rows(ch, index, rows, err)) {
+        bool swapped = false;
+        if (!swap_worker.empty()) {
+            std::string why;
+            swapped = encode_rows_swap(ch, index, rows, why);
+            if (!swapped) {
+                SRV_WRN("task %d: picture %d: the GPU encoder did not run (%s); encoding on the CPU\n", task_id, index, why.c_str());
+            }
+        }
+        if (!swapped && !encode_rows(ch, index, rows, err)) {
             return nullptr;
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         SRV_INF("task %d: picture %d: %d rows (%dx%d) encoded in %.0f ms on the %s\n", task_id, index, rows.n_tok, rows.nx, rows.ny, ms,
-                p_mmproj_gpu ? "GPU" : "CPU");
+                swapped ? "GPU (swap)" : p_mmproj_gpu ? "GPU" : "CPU");
+        {
+            std::lock_guard<std::mutex> lk(raw_m);
+            raw.erase(key);
+        }
         return pictures.put(key, std::move(rows));
+    }
+
+    // ---- --mmproj-swap ----------------------------------------------------------------------------------------------
+
+    // The request's pictures as sent, kept by the id mtmd gave each chunk: the worker reads the file, not mctx's
+    // prepared picture. `files` are the chunks' pictures in order (one chunk a picture; a tiled encoder is refused
+    // later anyway).
+    void remember_raw(const server_tokens & toks, const std::vector<raw_buffer> & files) const {
+        if (swap_worker.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(raw_m);
+        size_t k = 0;
+        for (size_t i = 0; i < toks.size();) {
+            if (toks[i] != LLAMA_TOKEN_NULL) {
+                ++i;
+                continue;
+            }
+            const mtmd_input_chunk * ch = toks.find_chunk(i).get();
+            const std::string id = chunk_id(ch);
+            if (k < files.size() && !id.empty() && raw.find(id) == raw.end()) {
+                raw[id] = files[k];
+                raw_order.push_back(id);
+                while (raw_order.size() > 64) {
+                    raw.erase(raw_order.front());
+                    raw_order.pop_front();
+                }
+            }
+            ++k;
+            i += mtmd_input_chunk_get_n_tokens(ch);
+        }
+    }
+
+    // The worker running in VRAM the engine gave back. Called between requests (launch), so the engine is idle.
+    bool swap_up(std::string & err) {
+        if (worker && worker->alive()) {
+            return true;
+        }
+        if (worker) {
+            swap_down("the GPU encoder exited");
+        }
+        if (swap_refused) {
+            err = "the engine keeps its expert cache";
+            return false;
+        }
+        const int64_t t0 = Engine::now_ms();
+        std::string reply;
+        if (!engine.command("CACHE " + std::to_string(swap_mib), "CACHE", reply, err, 120000)) {
+            swap_refused = true; // (an engine without CACHE, or a cache that cannot change size)
+            return false;
+        }
+        const int64_t t1 = Engine::now_ms();
+        std::vector<std::string> args = {swap_worker, "--mmproj", swap_mmproj, "--model", swap_vocab, "--threads", "4"};
+        if (swap_max_tokens > 0) { args.push_back("--image-max-tokens"); args.push_back(std::to_string(swap_max_tokens)); }
+        if (swap_min_tokens > 0) { args.push_back("--image-min-tokens"); args.push_back(std::to_string(swap_min_tokens)); }
+        worker = std::make_unique<Engine>();
+        if (!worker->start(swap_worker, args, err) || !worker->wait_ready(err, 120)) {
+            swap_down("the GPU encoder did not start");
+            return false;
+        }
+        if (worker->max_context() != vision_width) {
+            err = string_format("the GPU encoder's rows are %lld wide, not %d", worker->max_context(), vision_width);
+            swap_down("the GPU encoder does not match");
+            return false;
+        }
+        swap_is_up = true;
+        swap_last_ms = Engine::now_ms();
+        LOG_INF("vision swap: the expert cache gave %d MiB in %lld ms (%s); the GPU encoder started in %lld ms\n", swap_mib,
+                (long long) (t1 - t0), reply.c_str(), (long long) (Engine::now_ms() - t1));
+        return true;
+    }
+
+    // The worker stopped (its exit frees its VRAM) and the expert cache at its full size again. The engine must be
+    // idle: between requests.
+    void swap_down(const std::string & why) {
+        if (worker) {
+            worker->quit();
+            worker.reset();
+        }
+        swap_is_up = false;
+        std::string reply, err;
+        if (!engine.alive() || engine.busy()) {
+            return;
+        }
+        if (engine.command("CACHE 0", "CACHE", reply, err, 120000)) {
+            LOG_INF("vision swap: %s: the GPU encoder stopped, the expert cache has its VRAM back (%s)\n", why.c_str(), reply.c_str());
+        } else {
+            SRV_WRN("vision swap: %s: the expert cache did not grow back: %s\n", why.c_str(), err.c_str());
+        }
+    }
+
+    // one picture's rows from the worker; false (and `rows` untouched) when the CPU encoder has to do it
+    bool encode_rows_swap(const mtmd_input_chunk * ch, int index, strata_frontend::PictureRows & rows, std::string & err) {
+        raw_buffer bytes;
+        {
+            std::lock_guard<std::mutex> lk(raw_m);
+            const auto it = raw.find(chunk_id(ch));
+            if (it == raw.end()) {
+                err = "the picture's file was not kept";
+                return false;
+            }
+            bytes = it->second;
+        }
+        const int32_t n_tok = (int32_t) mtmd_input_chunk_get_n_tokens(ch);
+        const mtmd_image_tokens * it = mtmd_input_chunk_get_tokens_image(ch);
+        int32_t nx = 0, ny = 0;
+        if (it == nullptr || n_tok < 1 || !picture_grid(it, n_tok, nx, ny)) {
+            err = string_format("picture %d: %d rows are not a grid", index, n_tok);
+            return false;
+        }
+        if (!swap_up(err)) {
+            return false;
+        }
+        char name[] = "/tmp/unbiased-strata-picture-XXXXXX";
+        const int fd = ::mkstemp(name);
+        if (fd < 0) {
+            err = "cannot create the picture file";
+            return false;
+        }
+        std::FILE * f = ::fdopen(fd, "wb");
+        const bool wrote = f != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        if (f != nullptr) { std::fclose(f); } else { ::close(fd); }
+        const std::string rows_name = std::string(name) + ".rows";
+        std::string reply;
+        bool ok = wrote && worker->command(std::string("ENC ") + name + " " + rows_name, "OK", reply, err, 120000);
+        ::unlink(name);
+        if (!wrote) {
+            err = "cannot write the picture file";
+        }
+        long n = 0;
+        std::vector<float> embd;
+        if (ok) {
+            std::sscanf(reply.c_str(), "OK %ld", &n);
+            if (n != n_tok) {
+                err = string_format("the GPU encoder made %ld rows, the CPU one's plan is %d", n, n_tok);
+                ok = false;
+            }
+        }
+        if (ok) {
+            embd.resize((size_t) n_tok * (size_t) vision_width);
+            std::FILE * r = std::fopen(rows_name.c_str(), "rb");
+            ok = r != nullptr && std::fread(embd.data(), sizeof(float), embd.size(), r) == embd.size();
+            if (r != nullptr) { std::fclose(r); }
+            if (!ok) {
+                err = "cannot read the GPU encoder's rows";
+            }
+        }
+        ::unlink(rows_name.c_str());
+        swap_last_ms = Engine::now_ms();
+        if (!ok) {
+            return false;
+        }
+        rows.n_tok = n_tok;
+        rows.nx    = nx;
+        rows.ny    = ny;
+        rows.width = vision_width;
+        rows.embd  = std::move(embd);
+        return true;
     }
 
     // the projector's output for one chunk
@@ -1077,6 +1279,7 @@ struct strata_context_impl {
             const std::vector<raw_buffer> sub(files.begin() + (long) next_file, files.begin() + (long) (next_file + n_media));
             next_file += n_media;
             server_tokens part = process_mtmd_prompt(mctx, seg, sub, init_opt);
+            remember_raw(part, sub);
             // mtmd adds the BOS this prompt already has
             size_t i = (add_bos && part.size() > 0 && part[0] == llama_vocab_bos(vocab)) ? 1 : 0;
             while (i < part.size()) {
@@ -1128,6 +1331,7 @@ struct strata_context_impl {
                 inputs.push_back(tokenize_prompt(prompt.get<std::string>(), plain, files));
             } else if (res_type != TASK_RESPONSE_TYPE_NONE && mctx != nullptr) {
                 inputs.push_back(process_mtmd_prompt(mctx, prompt.get<std::string>(), files, init_opt));
+                remember_raw(inputs.back(), files);
             } else {
                 inputs = tokenize_input_prompts(vocab, mctx, prompt, true, true, init_opt);
             }
@@ -1355,6 +1559,13 @@ void strata_context::set_picture_cache(size_t entries, size_t bytes) {
     impl->pictures.configure(entries, bytes);
 }
 
+void strata_context::set_mmproj_swap(const std::string & worker_exe, const std::string & vocab_gguf, int mib, int idle_s) {
+    impl->swap_worker = worker_exe;
+    impl->swap_vocab  = vocab_gguf;
+    impl->swap_mib    = mib;
+    impl->swap_idle_s = idle_s;
+}
+
 bool strata_context::load(common_params & params, std::string & err) {
     auto & I = *impl;
     if (I.engine_is_hy4) {
@@ -1407,7 +1618,7 @@ bool strata_context::load(common_params & params, std::string & err) {
             return id >= 0 && gguf_get_kv_type(meta.get(), id) == GGUF_TYPE_STRING
                 ? gguf_get_val_str(meta.get(), id) : "";
         };
-        if (meta_string("general.architecture") == "inkling2") {
+        if (meta_string("general.architecture") == "inkling2" || meta_string("general.architecture") == "inkling2_loop") {
             const std::string pre = meta_string("tokenizer.ggml.pre");
             if (pre == "inkling2" || pre == "inkling" || pre == "gpt-4o") {
                 snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
@@ -1513,6 +1724,20 @@ bool strata_context::load(common_params & params, std::string & err) {
     I.queue_tasks.on_update_slots([this]() {
         impl->update_slots();
     });
+    if (!I.swap_worker.empty() && I.mctx != nullptr) {
+        // the queue runs update_slots only after a task: wake it while the GPU encoder is past its idle time
+        I.swap_timer = std::thread([impl = impl.get()]() {
+            while (!impl->stopping) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (impl->swap_is_up && Engine::now_ms() - impl->swap_last_ms.load() >= (int64_t) impl->swap_idle_s * 1000) {
+                    server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+                    task.id = impl->queue_tasks.get_new_id();
+                    impl->queue_tasks.post(std::move(task));
+                }
+            }
+        });
+        I.swap_timer.detach(); // (it only sleeps and posts; terminate() sets `stopping`)
+    }
     I.metrics.init();
     return true;
 }
@@ -1527,6 +1752,11 @@ void strata_context::stop_loop() {
 }
 
 void strata_context::terminate() {
+    impl->stopping = true;
+    if (impl->worker) {
+        impl->worker->quit();
+        impl->worker.reset();
+    }
     impl->engine.quit();
     if (impl->mctx) {
         mtmd_free(impl->mctx);

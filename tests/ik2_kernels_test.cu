@@ -542,27 +542,16 @@ double nvfp4_def(const uint8_t* blocks, size_t v) {
     return kv[j < 8 ? (byte & 0xF) : (byte >> 4)] * d;
 }
 
+std::vector<uint8_t> rand_blocks(int type, size_t n_values);
 void test_decode() {
-    const int types[] = {k::kNVFP4, k::kQ8_0, k::kQ5_K, k::kQ6_K, k::kIQ3_XXS, k::kIQ4_XS};
-    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS"};
-    for (int ti = 0; ti < 6; ++ti) {
+    const int types[] = {k::kNVFP4, k::kQ8_0, k::kQ5_K, k::kQ6_K, k::kIQ3_XXS, k::kIQ4_XS, k::kQ4_K, k::kIQ2_XXS,
+                         k::kIQ2_XS, k::kIQ2_S, k::kIQ1_S, k::kIQ4_NL, k::kMXFP4, k::kQ2_0, k::kIQ1_M};
+    const char* names[] = {"NVFP4", "Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "Q4_K", "IQ2_XXS",
+                           "IQ2_XS", "IQ2_S", "IQ1_S", "IQ4_NL", "MXFP4", "Q2_0", "IQ1_M"};
+    for (int ti = 0; ti < 15; ++ti) {
         const int type = types[ti], bv = k::block_values(type);
-        const size_t bb = k::block_bytes(type), nblk = 777, n = nblk * bv;
-        std::vector<uint8_t> raw(nblk * bb);
-        for (auto& b : raw) b = (uint8_t) rng();
-        // the F16 scales: finite and moderate (random bits would give inf / nan scales)
-        for (size_t b = 0; b < nblk; ++b) {
-            auto fix = [&](size_t off) {
-                uint8_t* p = raw.data() + b * bb + off;
-                uint16_t h = (uint16_t) (p[0] | (p[1] << 8));
-                h = (uint16_t) ((h & 0x83FF) | ((uint16_t) (8 + (h >> 10) % 8) << 10));
-                p[0] = (uint8_t) h, p[1] = (uint8_t) (h >> 8);
-            };
-            if (type == k::kQ8_0) fix(0);
-            if (type == k::kQ5_K) fix(0), fix(2);
-            if (type == k::kQ6_K) fix(208);
-        if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
-        }
+        const size_t nblk = 777, n = nblk * bv;
+        const std::vector<uint8_t> raw = rand_blocks(type, n);
         std::vector<float> hostv(n);
         k::decode_host(type, raw.data(), n, hostv.data());
         uint8_t* dr = dev(raw);
@@ -610,6 +599,12 @@ std::vector<uint8_t> rand_blocks(int type, size_t n_values) {
         if (type == k::kQ5_K) fix(0), fix(2);
         if (type == k::kQ6_K) fix(208);
         if (type == k::kIQ3_XXS || type == k::kIQ4_XS) fix(0);
+        if (type == k::kQ4_K) fix(0), fix(2);
+        if (type == k::kIQ2_XXS || type == k::kIQ2_XS || type == k::kIQ2_S || type == k::kIQ1_S ||
+            type == k::kIQ4_NL || type == k::kQ2_0)
+            fix(0);
+        if (type == k::kIQ1_M) raw[b * bb + 55] = (uint8_t) ((raw[b * bb + 55] & 0x8F) | 0x20);   // (d's exponent: 8 .. 11)
+        if (type == k::kMXFP4) raw[b * bb] = (uint8_t) (120 + raw[b * bb] % 8);   // (its E8M0 scale: about 1)
     }
     return raw;
 }
@@ -686,7 +681,12 @@ void test_experts_mv() {
                           {k::kQ5_K, k::kQ5_K, k::kQ6_K, "Q5_K / Q6_K"},
                           {k::kQ8_0, k::kNVFP4, k::kQ6_K, "mixed"},
                           {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4, "IQ3_XXS / NVFP4"},
-                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"}};
+                          {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K, "IQ4_XS / Q6_K"},
+                          {k::kIQ1_S, k::kIQ1_S, k::kQ2_0, "IQ1_S / Q2_0"},
+                          {k::kIQ2_XXS, k::kIQ2_XXS, k::kMXFP4, "IQ2_XXS / MXFP4"},
+                          {k::kIQ2_XS, k::kIQ2_S, k::kIQ4_NL, "IQ2_XS / IQ2_S / IQ4_NL"},
+                          {k::kIQ2_S, k::kIQ2_S, k::kNVFP4, "IQ2_S / NVFP4"},
+                          {k::kIQ1_M, k::kIQ1_M, k::kQ2_0, "IQ1_M / Q2_0"}};
     for (const Case& cs : cases) {
         const int E = 3;
         auto g = rand_blocks(cs.tg, (size_t) E * F * C), u = rand_blocks(cs.tu, (size_t) E * F * C),
@@ -765,9 +765,14 @@ void test_experts_grouped() {
                             {k::kQ8_0, k::kQ8_0, k::kQ8_0},
                             {k::kQ8_0, k::kNVFP4, k::kQ6_K},
                             {k::kIQ3_XXS, k::kIQ3_XXS, k::kNVFP4},
-                            {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K}};
-    const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K"};
-    for (int ti = 0; ti < 6; ++ti) {
+                            {k::kIQ4_XS, k::kIQ4_XS, k::kQ6_K},
+                            {k::kIQ1_S, k::kIQ1_S, k::kQ2_0},
+                            {k::kIQ2_XXS, k::kIQ2_XXS, k::kMXFP4},
+                            {k::kIQ2_XS, k::kIQ2_XS, k::kIQ4_NL},
+                            {k::kIQ2_S, k::kIQ2_S, k::kQ2_0}};
+    const char* tnames[] = {"NVFP4", "Q5_K/Q6_K", "Q8_0", "Q8_0/NVFP4/Q6_K", "IQ3_XXS/NVFP4", "IQ4_XS/Q6_K",
+                            "IQ1_S/Q2_0", "IQ2_XXS/MXFP4", "IQ2_XS/IQ4_NL", "IQ2_S/Q2_0"};
+    for (int ti = 0; ti < 10; ++ti) {
         const auto& ty = types[ti];
         auto g = rand_blocks(ty[0], (size_t) E * F * C), u = rand_blocks(ty[1], (size_t) E * F * C),
              d = rand_blocks(ty[2], (size_t) E * C * F);
@@ -886,6 +891,15 @@ void test_mv_blocks() {
         {k::kQ5_K, 513, 4608, "Q5_K N=513"},
         {k::kIQ3_XXS, 1031, 4608, "IQ3_XXS N=1031"},
         {k::kIQ4_XS, 513, 4608, "IQ4_XS N=513"},
+        {k::kQ4_K, 513, 4608, "Q4_K N=513"},
+        {k::kIQ1_S, 1031, 2304, "IQ1_S N=1031"},
+        {k::kIQ2_XXS, 513, 2304, "IQ2_XXS N=513"},
+        {k::kIQ1_M, 1031, 2304, "IQ1_M N=1031"},
+        {k::kIQ2_XS, 1031, 2304, "IQ2_XS N=1031"},
+        {k::kIQ2_S, 2307, 2304, "IQ2_S N=2307"},
+        {k::kQ2_0, 2307, 1152, "Q2_0 N=2307"},
+        {k::kMXFP4, 513, 1152, "MXFP4 N=513"},
+        {k::kIQ4_NL, 1031, 1152, "IQ4_NL N=1031"},
     };
     for (const Case& cs : cases) {
         const int N = cs.N, K = cs.K;
@@ -2673,6 +2687,373 @@ void test_q8_verify_tile() {
     cudaFree(ds);
 }
 
+// The 4-bit cache (k::kvq4): what prep_qkv_r_q4 writes is within half a step of the clipped K and the normalised V
+// (and the bytes kvq4_encode_host writes of the same values, but for a float's rounding); the three readers and the
+// unpack against a double reference over the cache's own decoded values, full layer and ring.
+void test_kv_q4() {
+    const int H = 12, KV = 2, D = 128, d_rel = 16, KD = KV * D;
+    const size_t RB = k::kvq4_row_bytes(KD);
+    expect_true("kvq4 row bytes (72 a head)", RB == (size_t) KV * 72);
+    {   // host encode / decode: the largest value of a block exact (to FP16), the rest within half a step
+        auto x = fvec(D, 3.0f);
+        uint8_t head[72];
+        float y[128];
+        k::kvq4_encode_host(x.data(), head);
+        k::kvq4_decode_host(head, y);
+        bool ok = true;
+        for (int b = 0; b < 4; ++b) {
+            float m = 0;
+            for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(x[32 * b + i]));
+            for (int i = 0; i < 32; ++i) {
+                const float e = std::fabs(y[32 * b + i] - x[32 * b + i]);
+                // (a step is m / 8; the largest positive value has no code of its own: it may be a whole step off)
+                if (e > m / 8 * 1.01f + 1e-6f) ok = false;
+                if (std::fabs(x[32 * b + i]) == m && x[32 * b + i] < 0 && e > m * 1e-3f) ok = false;
+            }
+        }
+        expect_true("kvq4 host round trip", ok);
+    }
+    for (int ring = 0; ring < 2; ++ring) {
+        const int T = 37, pos0 = ring ? 190 : 5, cap = ring ? 200 : 64;
+        const float qk_clip = 6.0f, rel_clip = 4.0f, eps = 1e-6f;
+        auto q = fvec((size_t) T * H * D, 2.0f), kin = fvec((size_t) T * KD, 1.5f), vin = fvec((size_t) T * KD, 0.7f),
+             r = fvec((size_t) T * H * d_rel);
+        float *dq = dev(q), *dk = dev(kin), *dv = dev(vin), *dr = dev(r);
+        k::kvq4 *dkc = (k::kvq4*) dev_n<uint8_t>((size_t) cap * RB), *dvc = (k::kvq4*) dev_n<uint8_t>((size_t) cap * RB);
+        k::prep_qkv_r_q4(dq, nullptr, dk, dkc, dv, dvc, dr, nullptr, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, nullptr,
+                         0.0f, 1.0f, pos0, ring ? cap : 0, 0);
+        const auto kb = host((const uint8_t*) dkc, (size_t) cap * RB), vb = host((const uint8_t*) dvc, (size_t) cap * RB);
+        uint16_t *uk = dev_n<uint16_t>((size_t) T * KD), *uv = dev_n<uint16_t>((size_t) T * KD);
+        k::unpack_kv_q4_to_f16(dkc, dvc, ring ? cap : 0, pos0, T, KD, uk, uv, 0);
+        const auto hk = host(uk, (size_t) T * KD), hv = host(uv, (size_t) T * KD);
+        bool near = true, same_bytes = true, unpack_ok = true;
+        size_t differ = 0;
+        for (int t = 0; t < T; ++t) {
+            const int slot = ring ? (pos0 + t) % cap : pos0 + t;
+            for (int g = 0; g < KV; ++g) {
+                const float* ks = &kin[((size_t) t * KV + g) * D];
+                const float* vs = &vin[((size_t) t * KV + g) * D];
+                double nk = 0, nv = 0;
+                for (int d = 0; d < D; ++d) nk += (double) ks[d] * ks[d], nv += (double) vs[d] * vs[d];
+                const double fk = std::min(1.0, qk_clip / (std::sqrt(nk) + 1e-6)), fv = 1.0 / std::sqrt(nv / D + eps);
+                float wk[128], wv[128], gk[128], gv[128];
+                for (int d = 0; d < D; ++d) wk[d] = (float) (ks[d] * fk), wv[d] = (float) (vs[d] * fv);
+                const uint8_t* bk = &kb[((size_t) slot * KV + g) * 72];
+                const uint8_t* bv = &vb[((size_t) slot * KV + g) * 72];
+                k::kvq4_decode_host(bk, gk);
+                k::kvq4_decode_host(bv, gv);
+                uint8_t ek[72], ev[72];
+                k::kvq4_encode_host(wk, ek);
+                k::kvq4_encode_host(wv, ev);
+                for (int i = 0; i < 72; ++i) differ += (ek[i] != bk[i]) + (ev[i] != bv[i]);
+                for (int b = 0; b < 4; ++b) {
+                    float mk = 0, mv = 0;
+                    for (int i = 0; i < 32; ++i)
+                        mk = std::max(mk, std::fabs(wk[32 * b + i])), mv = std::max(mv, std::fabs(wv[32 * b + i]));
+                    for (int i = 0; i < 32; ++i) {
+                        if (std::fabs(gk[32 * b + i] - wk[32 * b + i]) > mk / 8 * 1.01f + 1e-5f) near = false;
+                        if (std::fabs(gv[32 * b + i] - wv[32 * b + i]) > mv / 8 * 1.01f + 1e-5f) near = false;
+                    }
+                }
+                for (int d = 0; d < D; ++d) {
+                    const size_t o = ((size_t) t * KV + g) * D + d;
+                    if (std::fabs(h2f_host(hk[o]) - gk[d]) > 1e-3f * std::fabs(gk[d]) + 1e-6f) unpack_ok = false;
+                    if (std::fabs(h2f_host(hv[o]) - gv[d]) > 1e-3f * std::fabs(gv[d]) + 1e-6f) unpack_ok = false;
+                }
+            }
+        }
+        // (the device's norm is a float's, the host's a double's: a code on a rounding boundary may differ)
+        same_bytes = differ <= (size_t) T * KV * 2 * 72 / 200;
+        expect_true(ring ? "prep_qkv_r_q4 ring: within a step" : "prep_qkv_r_q4 full: within a step", near);
+        expect_true(ring ? "prep_qkv_r_q4 ring: the host's bytes" : "prep_qkv_r_q4 full: the host's bytes", same_bytes);
+        expect_true(ring ? "unpack_kv_q4 ring" : "unpack_kv_q4 full", unpack_ok);
+        for (float* p : {dq, dk, dv, dr}) cudaFree(p);
+        cudaFree(dkc), cudaFree(dvc), cudaFree(uk), cudaFree(uv);
+    }
+    // the readers: decode (1 query; one block and split), multi (5 queries), flash (many), full and ring
+    struct Case {
+        int n_pos, kv_cap, window, extent;
+        const char* name;
+    };
+    const Case cases[] = {{50, 0, 1 << 30, 64, "q4 full 50"}, {2500, 0, 1 << 30, 64, "q4 full 2500"},
+                          {1300, 1056, 1024, 256, "q4 ring 1056"}};
+    for (const Case& c : cases) {
+        const int rows = c.kv_cap > 0 ? c.kv_cap : c.n_pos;
+        std::vector<uint8_t> kb((size_t) rows * RB), vb((size_t) rows * RB);
+        std::vector<float> kd((size_t) rows * KD), vd((size_t) rows * KD);   // the cache's values, by slot
+        for (int pos = 0; pos < c.n_pos; ++pos) {
+            const int pr = c.kv_cap > 0 ? pos % c.kv_cap : pos;
+            for (int g = 0; g < KV; ++g) {
+                auto kx = fvec(D), vx = fvec(D);
+                k::kvq4_encode_host(kx.data(), &kb[((size_t) pr * KV + g) * 72]);
+                k::kvq4_encode_host(vx.data(), &vb[((size_t) pr * KV + g) * 72]);
+                k::kvq4_decode_host(&kb[((size_t) pr * KV + g) * 72], &kd[((size_t) pr * KV + g) * D]);
+                k::kvq4_decode_host(&vb[((size_t) pr * KV + g) * 72], &vd[((size_t) pr * KV + g) * D]);
+            }
+        }
+        const k::kvq4 *dkc = (const k::kvq4*) dev(kb), *dvc = (const k::kvq4*) dev(vb);
+        const float scale = 1.0f / std::sqrt((float) D);
+        auto proj = fvec((size_t) c.extent * d_rel);
+        float* dp = dev(proj);
+        // a query at qpos against keys lo .. qpos: the reference
+        auto ref = [&](const float* qh, const double* bias, double sk, int qp, int g, std::vector<double>& want) {
+            const int lo = std::max(0, qp - c.window + 1);
+            std::vector<double> l(qp + 1 - lo);
+            double m = sk;
+            for (int kp = lo; kp <= qp; ++kp) {
+                const float* kr = &kd[((size_t) (c.kv_cap > 0 ? kp % c.kv_cap : kp) * KV + g) * D];
+                double a = 0;
+                for (int d = 0; d < D; ++d) a += (double) qh[d] * kr[d];
+                a *= scale;
+                if (qp - kp < c.extent) a += bias[qp - kp];
+                l[kp - lo] = a, m = std::max(m, a);
+            }
+            double sum = std::exp(sk - m);
+            for (double a : l) sum += std::exp(a - m);
+            for (int d = 0; d < D; ++d) {
+                double o = 0;
+                for (int kp = lo; kp <= qp; ++kp)
+                    o += std::exp(l[kp - lo] - m) / sum * vd[((size_t) (c.kv_cap > 0 ? kp % c.kv_cap : kp) * KV + g) * D + d];
+                want.push_back(o);
+            }
+        };
+        {   // decode and multi: nq queries, the last at n_pos - 1
+            const int nq = 5, pos0 = c.n_pos - nq;
+            auto q = fvec((size_t) nq * H * D, 4.0f), r = fvec((size_t) nq * H * d_rel), sink = fvec((size_t) nq * H, 3.0f);
+            float *dq = dev(q), *dr = dev(r), *ds = dev(sink), *dout = dev_n<float>((size_t) nq * H * D);
+            float* w = dev_n<float>((size_t) nq * H * 128 * 130);
+            std::vector<double> want;
+            for (int i = 0; i < nq; ++i)
+                for (int h = 0; h < H; ++h) {
+                    std::vector<double> bias(c.extent);
+                    for (int dist = 0; dist < c.extent; ++dist) {
+                        double b = 0;
+                        for (int j = 0; j < d_rel; ++j)
+                            b += (double) r[((size_t) i * H + h) * d_rel + j] * proj[(size_t) dist * d_rel + j];
+                        bias[dist] = b;
+                    }
+                    ref(&q[((size_t) i * H + h) * D], bias.data(), sink[(size_t) i * H + h], pos0 + i, h / (H / KV), want);
+                }
+            const int k0 = c.window < (1 << 30) ? std::max(0, pos0 - c.window + 1) : 0;
+            k::attn_multi_q4(dq, dr, ds, dkc, dvc, c.kv_cap, nq, H, KV, k0, pos0 + nq - k0, pos0, scale, dp, d_rel,
+                             c.extent, c.window, w, dout, 0);
+            char label[64];
+            std::snprintf(label, sizeof label, "attn_multi_q4 %s", c.name);
+            expect(label, host(dout, want.size()), want, 2e-4, 2e-5);
+            const int qp = pos0 + nq - 1, k1 = c.window < (1 << 30) ? std::max(0, qp - c.window + 1) : 0;
+            k::attn_decode_q4(dq + (size_t) (nq - 1) * H * D, dr + (size_t) (nq - 1) * H * d_rel, ds + (size_t) (nq - 1) * H,
+                              dkc, dvc, c.kv_cap, H, KV, D, k1, qp + 1 - k1, qp, scale, dp, d_rel, c.extent, c.window, w,
+                              dout, 0);
+            std::snprintf(label, sizeof label, "attn_decode_q4 %s", c.name);
+            expect(label, host(dout, (size_t) H * D),
+                   std::vector<double>(want.end() - (size_t) H * D, want.end()), 2e-4, 2e-5);
+            for (float* p : {dq, dr, ds, dout, w}) cudaFree(p);
+        }
+        {   // flash: Tq queries ending at n_pos - 1, FP16 queries, the bias as a table
+            const int Tq = std::min(c.n_pos, 70), qpos0 = c.n_pos - Tq, q_ld = H * D + 64, o_ld = H * D + 32;
+            auto qf = fvec((size_t) Tq * q_ld, 4.0f);
+            std::vector<uint16_t> q16(qf.size());
+            for (size_t i = 0; i < qf.size(); ++i) q16[i] = f2h_host(qf[i]), qf[i] = h2f_host(q16[i]);
+            auto bias = fvec((size_t) Tq * H * c.extent, 2.0f), sink = fvec((size_t) Tq * H, 3.0f);
+            uint16_t* dq = dev(q16);
+            float *db = dev(bias), *ds = dev(sink), *dout = dev_n<float>((size_t) Tq * o_ld);
+            const size_t scr = (size_t) 8 * Tq * H * (D + 2);
+            float* dscr = dev_n<float>(scr);
+            k::attn_flash_q4(dq, q_ld, dkc, dvc, c.kv_cap, H, KV, D, Tq, qpos0, scale, db, c.extent, c.window, ds, dout,
+                             o_ld, dscr, scr, 3, 0);
+            const auto out = host(dout, (size_t) Tq * o_ld);
+            std::vector<float> got;
+            std::vector<double> want;
+            for (int i = 0; i < Tq; ++i)
+                for (int h = 0; h < H; ++h) {
+                    std::vector<double> b(c.extent);
+                    for (int dist = 0; dist < c.extent; ++dist) b[dist] = bias[((size_t) i * H + h) * c.extent + dist];
+                    ref(&qf[(size_t) i * q_ld + h * D], b.data(), sink[(size_t) i * H + h], qpos0 + i, h / (H / KV), want);
+                    for (int d = 0; d < D; ++d) got.push_back(out[(size_t) i * o_ld + h * D + d]);
+                }
+            char label[64];
+            std::snprintf(label, sizeof label, "attn_flash_q4 %s", c.name);
+            expect(label, got, want, 1e-2, 2e-3);
+            cudaFree(dq);
+            for (float* p : {db, ds, dout, dscr}) cudaFree(p);
+        }
+        cudaFree((void*) dkc), cudaFree((void*) dvc), cudaFree(dp);
+    }
+}
+
+// The rotated 2-bit cache (k::kvq2).  fwht128 is its own inverse and the host's; prep_qkv_r_q2 leaves q rotated and
+// writes K / V whose decoded values are the rotated originals to a 2-bit quantizer's error (about 12% of the
+// energy for Gaussian values); the readers against a double reference over the cache's decoded values.
+void test_kv_q2() {
+    const int H = 12, KV = 2, D = 128, d_rel = 16, KD = KV * D;
+    {
+        auto x = fvec((size_t) 9 * D, 2.0f);
+        float* dx = dev(x);
+        k::fwht128(dx, 9, 0);
+        auto once = host(dx, x.size());
+        std::vector<double> want;
+        for (int r = 0; r < 9; ++r) {
+            float y[128];
+            std::copy(x.begin() + r * D, x.begin() + (r + 1) * D, y);
+            k::fwht128_host(y);
+            want.insert(want.end(), y, y + D);
+        }
+        expect("fwht128 against the host", once, want, 1e-5, 1e-5);
+        k::fwht128(dx, 9, 0);
+        expect("fwht128 twice: the values back", host(dx, x.size()), std::vector<double>(x.begin(), x.end()), 1e-5, 1e-5);
+        cudaFree(dx);
+    }
+    {
+        const int T = 21, pos0 = 3, cap = 64;
+        const float qk_clip = 6.0f, eps = 1e-6f;
+        auto q = fvec((size_t) T * H * D, 0.3f), kin = fvec((size_t) T * KD, 0.4f), vin = fvec((size_t) T * KD, 0.7f),
+             r = fvec((size_t) T * H * d_rel);
+        float *dq = dev(q), *dk = dev(kin), *dv = dev(vin), *dr = dev(r);
+        k::kvq2 *dkc = (k::kvq2*) dev_n<uint8_t>((size_t) cap * KV * 40), *dvc = (k::kvq2*) dev_n<uint8_t>((size_t) cap * KV * 40);
+        k::prep_qkv_r_q2(dq, nullptr, dk, dkc, dv, dvc, dr, nullptr, T, H, KV, D, d_rel, qk_clip, 4.0f, eps, nullptr, 0.0f,
+                         1.0f, pos0, 0, 0);
+        std::vector<double> wq;
+        for (int i = 0; i < T * H; ++i) {   // (norms under the clip: q is only rotated)
+            float y[128];
+            std::copy(q.begin() + (size_t) i * D, q.begin() + (size_t) (i + 1) * D, y);
+            k::fwht128_host(y);
+            wq.insert(wq.end(), y, y + D);
+        }
+        expect("prep_qkv_r_q2: q rotated", host(dq, q.size()), wq, 1e-4, 1e-5);
+        const auto kb = host((const uint8_t*) dkc, (size_t) cap * KV * 40), vb = host((const uint8_t*) dvc, (size_t) cap * KV * 40);
+        double err = 0, tot = 0;
+        size_t differ = 0;
+        for (int t = 0; t < T; ++t)
+            for (int g = 0; g < KV; ++g)
+                for (int kv = 0; kv < 2; ++kv) {
+                    const float* src = kv ? &vin[((size_t) t * KV + g) * D] : &kin[((size_t) t * KV + g) * D];
+                    double n2 = 0;
+                    for (int d = 0; d < D; ++d) n2 += (double) src[d] * src[d];
+                    const double f = kv ? 1.0 / std::sqrt(n2 / D + eps) : std::min(1.0, qk_clip / (std::sqrt(n2) + 1e-6));
+                    float w[128], got[128];
+                    for (int d = 0; d < D; ++d) w[d] = (float) (src[d] * f);
+                    k::fwht128_host(w);
+                    const uint8_t* b = &(kv ? vb : kb)[((size_t) (pos0 + t) * KV + g) * 40];
+                    k::kvq2_decode_host(b, got);
+                    uint8_t e[40];
+                    k::kvq2_encode_host(w, e);
+                    for (int i = 0; i < 40; ++i) differ += e[i] != b[i];
+                    for (int d = 0; d < D; ++d) err += ((double) got[d] - w[d]) * (got[d] - w[d]), tot += (double) w[d] * w[d];
+                }
+        std::printf("     kvq2: quantization error %.3f of the energy, %zu bytes off the host's\n", err / tot, differ);
+        expect_true("prep_qkv_r_q2: K / V within a 2-bit quantizer's error", err / tot < 0.2);
+        expect_true("prep_qkv_r_q2: the host's bytes", differ <= (size_t) T * KV * 2 * 40 / 50);
+        for (float* p : {dq, dk, dv, dr}) cudaFree(p);
+        cudaFree(dkc), cudaFree(dvc);
+    }
+    struct Case {
+        int n_pos, kv_cap, window, extent;
+        const char* name;
+    };
+    const Case cases[] = {{2500, 0, 1 << 30, 64, "q2 full 2500"}, {1300, 1056, 1024, 256, "q2 ring 1056"}};
+    for (const Case& c : cases) {
+        const int rows = c.kv_cap > 0 ? c.kv_cap : c.n_pos;
+        std::vector<uint8_t> kb((size_t) rows * KV * 40), vb((size_t) rows * KV * 40);
+        std::vector<float> kd((size_t) rows * KD), vd((size_t) rows * KD);
+        for (int pos = 0; pos < c.n_pos; ++pos) {
+            const int pr = c.kv_cap > 0 ? pos % c.kv_cap : pos;
+            for (int g = 0; g < KV; ++g) {
+                auto kx = fvec(D), vx = fvec(D);
+                k::kvq2_encode_host(kx.data(), &kb[((size_t) pr * KV + g) * 40]);
+                k::kvq2_encode_host(vx.data(), &vb[((size_t) pr * KV + g) * 40]);
+                k::kvq2_decode_host(&kb[((size_t) pr * KV + g) * 40], &kd[((size_t) pr * KV + g) * D]);
+                k::kvq2_decode_host(&vb[((size_t) pr * KV + g) * 40], &vd[((size_t) pr * KV + g) * D]);
+            }
+        }
+        const k::kvq2 *dkc = (const k::kvq2*) dev(kb), *dvc = (const k::kvq2*) dev(vb);
+        const float scale = 1.0f / std::sqrt((float) D);
+        auto proj = fvec((size_t) c.extent * d_rel);
+        float* dp = dev(proj);
+        auto ref = [&](const float* qh, const double* bias, double sk, int qp, int g, std::vector<double>& want) {
+            const int lo = std::max(0, qp - c.window + 1);
+            std::vector<double> l(qp + 1 - lo);
+            double m = sk;
+            for (int kp = lo; kp <= qp; ++kp) {
+                const float* kr = &kd[((size_t) (c.kv_cap > 0 ? kp % c.kv_cap : kp) * KV + g) * D];
+                double a = 0;
+                for (int d = 0; d < D; ++d) a += (double) qh[d] * kr[d];
+                a *= scale;
+                if (qp - kp < c.extent) a += bias[qp - kp];
+                l[kp - lo] = a, m = std::max(m, a);
+            }
+            double sum = std::exp(sk - m);
+            for (double a : l) sum += std::exp(a - m);
+            for (int d = 0; d < D; ++d) {
+                double o = 0;
+                for (int kp = lo; kp <= qp; ++kp)
+                    o += std::exp(l[kp - lo] - m) / sum * vd[((size_t) (c.kv_cap > 0 ? kp % c.kv_cap : kp) * KV + g) * D + d];
+                want.push_back(o);
+            }
+        };
+        {
+            const int nq = 5, pos0 = c.n_pos - nq;
+            auto q = fvec((size_t) nq * H * D, 4.0f), r = fvec((size_t) nq * H * d_rel), sink = fvec((size_t) nq * H, 3.0f);
+            float *dq = dev(q), *dr = dev(r), *ds = dev(sink), *dout = dev_n<float>((size_t) nq * H * D);
+            float* w = dev_n<float>((size_t) nq * H * 128 * 130);
+            std::vector<double> want;
+            for (int i = 0; i < nq; ++i)
+                for (int h = 0; h < H; ++h) {
+                    std::vector<double> bias(c.extent);
+                    for (int dist = 0; dist < c.extent; ++dist) {
+                        double b = 0;
+                        for (int j = 0; j < d_rel; ++j)
+                            b += (double) r[((size_t) i * H + h) * d_rel + j] * proj[(size_t) dist * d_rel + j];
+                        bias[dist] = b;
+                    }
+                    ref(&q[((size_t) i * H + h) * D], bias.data(), sink[(size_t) i * H + h], pos0 + i, h / (H / KV), want);
+                }
+            const int k0 = c.window < (1 << 30) ? std::max(0, pos0 - c.window + 1) : 0;
+            k::attn_multi_q2(dq, dr, ds, dkc, dvc, c.kv_cap, nq, H, KV, k0, pos0 + nq - k0, pos0, scale, dp, d_rel,
+                             c.extent, c.window, w, dout, 0);
+            char label[64];
+            std::snprintf(label, sizeof label, "attn_multi_q2 %s", c.name);
+            expect(label, host(dout, want.size()), want, 2e-4, 2e-5);
+            const int qp = pos0 + nq - 1, k1 = c.window < (1 << 30) ? std::max(0, qp - c.window + 1) : 0;
+            k::attn_decode_q2(dq + (size_t) (nq - 1) * H * D, dr + (size_t) (nq - 1) * H * d_rel, ds + (size_t) (nq - 1) * H,
+                              dkc, dvc, c.kv_cap, H, KV, D, k1, qp + 1 - k1, qp, scale, dp, d_rel, c.extent, c.window, w,
+                              dout, 0);
+            std::snprintf(label, sizeof label, "attn_decode_q2 %s", c.name);
+            expect(label, host(dout, (size_t) H * D), std::vector<double>(want.end() - (size_t) H * D, want.end()), 2e-4,
+                   2e-5);
+            for (float* p : {dq, dr, ds, dout, w}) cudaFree(p);
+        }
+        {
+            const int Tq = 70, qpos0 = c.n_pos - Tq, q_ld = H * D + 64, o_ld = H * D + 32;
+            auto qf = fvec((size_t) Tq * q_ld, 4.0f);
+            std::vector<uint16_t> q16(qf.size());
+            for (size_t i = 0; i < qf.size(); ++i) q16[i] = f2h_host(qf[i]), qf[i] = h2f_host(q16[i]);
+            auto bias = fvec((size_t) Tq * H * c.extent, 2.0f), sink = fvec((size_t) Tq * H, 3.0f);
+            uint16_t* dq = dev(q16);
+            float *db = dev(bias), *ds = dev(sink), *dout = dev_n<float>((size_t) Tq * o_ld);
+            const size_t scr = (size_t) 8 * Tq * H * (D + 2);
+            float* dscr = dev_n<float>(scr);
+            k::attn_flash_q2(dq, q_ld, dkc, dvc, c.kv_cap, H, KV, D, Tq, qpos0, scale, db, c.extent, c.window, ds, dout,
+                             o_ld, dscr, scr, 3, 0);
+            const auto out = host(dout, (size_t) Tq * o_ld);
+            std::vector<float> got;
+            std::vector<double> want;
+            for (int i = 0; i < Tq; ++i)
+                for (int h = 0; h < H; ++h) {
+                    std::vector<double> b(c.extent);
+                    for (int dist = 0; dist < c.extent; ++dist) b[dist] = bias[((size_t) i * H + h) * c.extent + dist];
+                    ref(&qf[(size_t) i * q_ld + h * D], b.data(), sink[(size_t) i * H + h], qpos0 + i, h / (H / KV), want);
+                    for (int d = 0; d < D; ++d) got.push_back(out[(size_t) i * o_ld + h * D + d]);
+                }
+            char label[64];
+            std::snprintf(label, sizeof label, "attn_flash_q2 %s", c.name);
+            expect(label, got, want, 1e-2, 2e-3);
+            cudaFree(dq);
+            for (float* p : {db, ds, dout, dscr}) cudaFree(p);
+        }
+        cudaFree((void*) dkc), cudaFree((void*) dvc), cudaFree(dp);
+    }
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -2697,6 +3078,7 @@ int main() {
     test_attn_f16();
     test_round2_fused();
     test_fp8_kv();
+    test_kv_q4();
     test_round6();
     test_attn_flash();   // (last: its random data leaves the others' as they were)
     test_attn_decode_mma();
@@ -2705,6 +3087,7 @@ int main() {
     test_expert_limbs();
     test_experts_mma();
     test_q8_verify_tile();
+    test_kv_q2();   // (after the others: their random data as it was)
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
