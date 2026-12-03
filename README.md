@@ -166,6 +166,9 @@ Set `"reasoning_effort":"none"` for a direct answer or choose a level
 such as `"medium"` to receive `reasoning_content`. Streaming and function calls use the same endpoint.
 For CUDA speculative decoding, append `--draft /models/mtp.safetensors` after the engine options, using the drafter
 from Thinking Machines' Inkling-2-Mini checkpoint.
+The drafter needs FP16 or FP8 K/V and every expert in VRAM; `--draft` with `IK2_KV=q4` or `q2` is refused at start.
+To check a build on a CUDA card through the HTTP server (each K/V format, `--slots`, the drafter, the refused
+combinations), run `python3 frontend/tests/ik2_real_engine.py build/bin/unbiased-strata build/bin/strata-ik2 "$MODEL" --draft /models/mtp.safetensors`.
 To check tokenization, streamed responses, and tool-call round trips on a machine without CUDA, run
 `make frontend` and `python3 frontend/tests/inkling_chat.py build-frontend/bin/unbiased-strata "$MODEL"`. Add the projector path as the last argument to test image input.
 Inkling sampling supports temperature, top-p, min-p and a seed. Top-k defaults to the server setting. A value of zero uses the full candidate buffer (1,000 on CUDA and 128 on Metal). The HTTP API rejects logit bias and ignore-EOS on both backends. Repetition, frequency and presence penalties are available on Metal.
