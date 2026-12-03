@@ -4750,6 +4750,9 @@ int main(int argc, char** argv) {
         if (g_kv_q4 || g_kv_q2) {
             if (c.D != 128) die("IK2_KV=q4 / q2 needs heads of 128 values");
             if (g_kv_managed) die("IK2_KV=q4 / q2 with IK2_KV_MANAGED: not supported");
+            // The drafter runs on the resident path, which q4 / q2 K/V rule out: it would load, take its VRAM and never be
+            // offered a token (USTRAT-25).
+            if (!draft_path.empty()) die("--draft with IK2_KV=q4 / q2: speculative decoding needs FP16 or FP8 K/V");
             if (g_kv_q2 && (!g_flash || (getenv("IK2_RELB") && !atoi(getenv("IK2_RELB")))))
                 die("IK2_KV=q2 needs the flash kernel (IK2_FLASH and IK2_RELB left on)");
             g_fast_want = false;
