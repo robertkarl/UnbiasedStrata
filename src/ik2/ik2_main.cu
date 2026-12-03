@@ -102,12 +102,21 @@ namespace {
 
 namespace k = ik2::k;
 
+// A fatal error's way out.  Not std::exit(): in --serve a thread sits in getline(std::cin) holding stdin's lock,
+// exit() flushes every stream and waits for that lock forever, and the server in front of the engine never sees it
+// go (the request hangs; USTRAT-26).  So: flush what was said, and leave without the exit handlers.
+[[noreturn]] void fatal_exit() {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+
 #define CU(x)                                                                                              \
     do {                                                                                                   \
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "strata-ik2: %s: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                    \
         }                                                                                                  \
     } while (0)
 #define CB(x)                                                                                              \
@@ -115,13 +124,13 @@ namespace k = ik2::k;
         cublasStatus_t e_ = (x);                                                                           \
         if (e_ != CUBLAS_STATUS_SUCCESS) {                                                                 \
             std::fprintf(stderr, "strata-ik2: %s: cuBLAS status %d (line %d)\n", #x, (int) e_, __LINE__);    \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                    \
         }                                                                                                  \
     } while (0)
 
 [[noreturn]] void die(const std::string& m) {
     std::fprintf(stderr, "strata-ik2: %s\n", m.c_str());
-    std::exit(1);
+    fatal_exit();
 }
 
 std::string fmt_gib(size_t b) {
