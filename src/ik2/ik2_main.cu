@@ -5261,6 +5261,9 @@ int main(int argc, char** argv) {
                 Vi.rec_x[i] = dalloc<float>((size_t) ik2::draft::kBlock * cc[i]);
             }
         }
+        // use_seq() copies a conversation's visits over M.V at every request: the records have to be in the
+        // conversation's own copy too, or the first request finds them null and block_init dies.
+        if (!M.Vs.empty()) M.Vs[0] = M.V;
         std::printf("drafter: %s, %.2f GiB of VRAM, %.1f s\n", draft_path.c_str(),
                     ik2::draft::bytes(drafter) / 1073741824.0, now() - t0);
     }
@@ -5275,6 +5278,7 @@ int main(int argc, char** argv) {
                 v.rec_x[j] = dalloc<float>((size_t)suffix_window * cc[j]);
             }
         }
+        if (!M.Vs.empty()) M.Vs[0] = M.V;   // (as for the drafter's records: use_seq() reads the conversation's copy)
         std::printf("suffix verification: up to %d inputs per target forward\n", suffix_window);
     } else
         suffix_window = 0;
