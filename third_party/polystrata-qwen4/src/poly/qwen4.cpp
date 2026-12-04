@@ -354,8 +354,13 @@ void Qwen4::load_layer(int il) {
     }
 
     load_moe(il);
+#if defined(STRATA_GPU_METAL)
+    // Metal's q4_shexp_gate_mul reads sh_gate_inp directly as FP32.
+    B.sh_gate_inp = f32("ffn_gate_inp_shexp.weight", n_embd_);
+#else
     B.sh_gate_inp = upload(tensor(il, "ffn_gate_inp_shexp.weight"), blk(il, "ffn_gate_inp_shexp.weight"),
                            n_embd_, 1, kExactBF16);
+#endif
 
     if (il == n_layer_ - 1) {
         out_hc_ = load_gr(-1, "output_hc", false);
