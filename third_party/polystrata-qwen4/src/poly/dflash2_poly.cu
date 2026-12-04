@@ -2936,7 +2936,7 @@ struct DFlash2Drafter::Impl {
                 launch_gemm(ms, os, 2, h_in, xq_in, xd_in, n, st);
                 kv_ring_kernel<<<dim3(n, cfg.num_kv_heads), kHd, 0, st>>>(
                     kc_buf, vc_buf, L.k_norm, pos, rt, kring[l], vring[l], kRing, cfg.num_kv_heads, cfg.rms_norm_eps,
-                    tag, d_meta + 18);
+                    l == 0 ? tag : nullptr, d_meta + 18);
                 check_kernel("kv_ring");
                 if (fork_active) cudaEventRecord(ev_ctx[l], st);
             }
@@ -3262,11 +3262,18 @@ bool DFlash2Drafter::validate_taps(int target_n_layer, std::string& err) const {
         err = "dflash2_poly: tap_layers is empty";
         return false;
     }
-    for (int t : impl_->cfg.tap_layers) {
+    for (size_t i = 0; i < impl_->cfg.tap_layers.size(); ++i) {
+        const int t = impl_->cfg.tap_layers[i];
         if (t < 0 || (target_n_layer > 0 && t >= target_n_layer)) {
             err = "dflash2_poly: tap layer " + std::to_string(t) + " out of range [0, " +
                   std::to_string(target_n_layer) + ")";
             return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (impl_->cfg.tap_layers[j] == t) {
+                err = "dflash2_poly: duplicate tap layer " + std::to_string(t);
+                return false;
+            }
         }
     }
     return true;
@@ -3391,7 +3398,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     // 2. Determine weight quantization mode
     WeightQuant wq = opts.quant;
     if (wq == WeightQuant::kAuto) {
-        wq = WeightQuant::kQ4_0;
+        wq = WeightQuant::kQ8_0;
         if (const char* e = std::getenv("STRATA_POLY_DF2_QUANT"); e && *e) {
             if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "BF16") == 0) wq = WeightQuant::kBF16;
             else if (std::strcmp(e, "q8_0") == 0 || std::strcmp(e, "Q8_0") == 0 || std::strcmp(e, "q8") == 0)
@@ -4024,6 +4031,15 @@ bool DFlash2Drafter::context_async(const float* taps_dev, int64_t n, int64_t pos
         return false;
     }
     if (n <= 0) return true;
+    if (pos0 < 0) {
+        err = "dflash2_poly: negative pos0";
+        return false;
+    }
+    if (!impl_->cfg.use_sliding_window && pos0 + n > kRing) {
+        err = "dflash2_poly: context length " + std::to_string(pos0 + n) + " exceeds ring capacity " +
+              std::to_string(kRing) + " with use_sliding_window=false";
+        return false;
+    }
     if (n > kMaxRows) {
         err = "dflash2_poly: context_async supports at most 8 rows (use context() for larger batches)";
         return false;
@@ -4044,6 +4060,15 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
         return false;
     }
     if (n <= 0) return true;
+    if (pos0 < 0) {
+        err = "dflash2_poly: negative pos0";
+        return false;
+    }
+    if (!impl_->cfg.use_sliding_window && pos0 + n > kRing) {
+        err = "dflash2_poly: context length " + std::to_string(pos0 + n) + " exceeds ring capacity " +
+              std::to_string(kRing) + " with use_sliding_window=false";
+        return false;
+    }
     if (!context_wait(err)) return false;
     const Clock::time_point t0 = Clock::now();
     const OnDevice on_dev(impl_->device);
@@ -4148,6 +4173,15 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
     const OnDevice on_dev(impl_->device);
     impl_->launch_t0 = Clock::now();
     const int64_t s = pos0 + n_new;
+    if (pos0 < 0) {
+        err = "dflash2_poly: negative pos0";
+        return false;
+    }
+    if (!impl_->cfg.use_sliding_window && s > kRing) {
+        err = "dflash2_poly: context length " + std::to_string(s) + " exceeds ring capacity " +
+              std::to_string(kRing) + " with use_sliding_window=false";
+        return false;
+    }
     const int B = impl_->cfg.block_size;
 
     for (int i = 0; i < kMaxRows; ++i) impl_->h_meta[i] = (int32_t) (i < n_new ? (pos0 + i) : pos0);

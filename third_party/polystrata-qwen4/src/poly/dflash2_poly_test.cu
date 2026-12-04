@@ -24,9 +24,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -425,6 +427,127 @@ bool run_synthetic_suite() {
                 return false;
             }
             std::fprintf(stderr, "[PASS] tap bounds rejection (target_n_layer=3): %s\n", err.c_str());
+        }
+
+        // 1b. P2-3: Duplicate target_layer_ids MUST be rejected by validate_taps() / load().
+        if (is_causal) {
+            const fs::path dupdir = tmpdir / "dup_taps";
+            fs::create_directories(dupdir);
+            fs::copy_file(tmpdir / "model.safetensors", dupdir / "model.safetensors",
+                          fs::copy_options::overwrite_existing);
+            {
+                std::ofstream cf(dupdir / "config.json");
+                cf << "{\n"
+                   << "  \"hidden_size\": " << N << ",\n"
+                   << "  \"vocab_size\": " << ref.V << ",\n"
+                   << "  \"draft_vocab_size\": " << ref.V << ",\n"
+                   << "  \"num_hidden_layers\": " << ref.L << ",\n"
+                   << "  \"intermediate_size\": " << I << ",\n"
+                   << "  \"rms_norm_eps\": 1e-6,\n"
+                   << "  \"num_attention_heads\": " << ref.NH << ",\n"
+                   << "  \"num_key_value_heads\": " << ref.NKV << ",\n"
+                   << "  \"head_dim\": " << ref.HD << ",\n"
+                   << "  \"is_causal\": true,\n"
+                   << "  \"sliding_window\": " << ref.win << ",\n"
+                   << "  \"use_sliding_window\": true,\n"
+                   << "  \"rope_theta\": " << ref.theta << ",\n"
+                   << "  \"block_size\": " << ref.B << ",\n"
+                   << "  \"dflash_config\": {\n"
+                   << "    \"block_size\": " << ref.B << ",\n"
+                   << "    \"target_layer_ids\": [1, 1],\n"
+                   << "    \"mask_token_id\": " << ref.mask_id << ",\n"
+                   << "    \"conv_kernel_size\": 2,\n"
+                   << "    \"conv_group_size\": 16,\n"
+                   << "    \"selector_rank\": 256,\n"
+                   << "    \"selector_top_k\": 16,\n"
+                   << "    \"output_multiplier\": 1.0,\n"
+                   << "    \"final_logit_softcapping\": null\n"
+                   << "  }\n"
+                   << "}\n";
+            }
+            DFlash2Drafter bad;
+            std::string err;
+            DFlash2Drafter::LoadOptions opt;
+            opt.target_n_layer = 4;
+            if (bad.load(dupdir.string(), 0, err, opt)) {
+                std::fprintf(stderr, "FAIL: expected duplicate target_layer_ids [1, 1] rejection\n");
+                return false;
+            }
+            std::fprintf(stderr, "[PASS] duplicate tap rejection ([1, 1]): %s\n", err.c_str());
+        }
+
+        // 1c. P2-3: use_sliding_window=false MUST reject pos0 + n > kRing / s > kRing.
+        if (is_causal) {
+            const fs::path noswdir = tmpdir / "no_sw";
+            fs::create_directories(noswdir);
+            fs::copy_file(tmpdir / "model.safetensors", noswdir / "model.safetensors",
+                          fs::copy_options::overwrite_existing);
+            {
+                std::ofstream cf(noswdir / "config.json");
+                cf << "{\n"
+                   << "  \"hidden_size\": " << N << ",\n"
+                   << "  \"vocab_size\": " << ref.V << ",\n"
+                   << "  \"draft_vocab_size\": " << ref.V << ",\n"
+                   << "  \"num_hidden_layers\": " << ref.L << ",\n"
+                   << "  \"intermediate_size\": " << I << ",\n"
+                   << "  \"rms_norm_eps\": 1e-6,\n"
+                   << "  \"num_attention_heads\": " << ref.NH << ",\n"
+                   << "  \"num_key_value_heads\": " << ref.NKV << ",\n"
+                   << "  \"head_dim\": " << ref.HD << ",\n"
+                   << "  \"is_causal\": true,\n"
+                   << "  \"sliding_window\": " << ref.win << ",\n"
+                   << "  \"use_sliding_window\": false,\n"
+                   << "  \"rope_theta\": " << ref.theta << ",\n"
+                   << "  \"block_size\": " << ref.B << ",\n"
+                   << "  \"dflash_config\": {\n"
+                   << "    \"block_size\": " << ref.B << ",\n"
+                   << "    \"target_layer_ids\": [1, 3],\n"
+                   << "    \"mask_token_id\": " << ref.mask_id << ",\n"
+                   << "    \"conv_kernel_size\": 2,\n"
+                   << "    \"conv_group_size\": 16,\n"
+                   << "    \"selector_rank\": 256,\n"
+                   << "    \"selector_top_k\": 16,\n"
+                   << "    \"output_multiplier\": 1.0,\n"
+                   << "    \"final_logit_softcapping\": null\n"
+                   << "  }\n"
+                   << "}\n";
+            }
+            DFlash2Drafter nosw;
+            std::string err;
+            DFlash2Drafter::LoadOptions opt;
+            opt.target_n_layer = 4;
+            opt.quant = DFlash2Drafter::WeightQuant::kBF16;
+            if (!nosw.load(noswdir.string(), 0, err, opt)) {
+                std::fprintf(stderr, "FAIL: no_sw load failed: %s\n", err.c_str());
+                return false;
+            }
+            if (nosw.context(nosw.landing(), 1, DFlash2Drafter::kRing, err)) {
+                std::fprintf(stderr, "FAIL: expected context() rejection when use_sliding_window=false and pos0+n > kRing\n");
+                return false;
+            }
+            std::fprintf(stderr, "[PASS] non-sliding-window context() ring bound check: %s\n", err.c_str());
+            if (nosw.context_async(nosw.landing(), 1, DFlash2Drafter::kRing, err)) {
+                std::fprintf(stderr, "FAIL: expected context_async() rejection when use_sliding_window=false and pos0+n > kRing\n");
+                return false;
+            }
+            std::fprintf(stderr, "[PASS] non-sliding-window context_async() ring bound check: %s\n", err.c_str());
+            if (!nosw.bind_host_embed([&](int32_t, float* out) { std::memset(out, 0, (size_t) N * sizeof(float)); }, err)) {
+                std::fprintf(stderr, "FAIL: no_sw bind_host_embed: %s\n", err.c_str());
+                return false;
+            }
+            float* d_dummy_head = nullptr;
+            cudaMalloc(&d_dummy_head, (size_t) ref.V * (size_t) N * sizeof(float));
+            cudaMemset(d_dummy_head, 0, (size_t) ref.V * (size_t) N * sizeof(float));
+            bool ok_head = nosw.bind_head(d_dummy_head, 0u, ref.V, {}, err);
+            int32_t dt[7] = {};
+            float dp[7] = {};
+            bool rej_draft = ok_head && !nosw.draft(nosw.landing(), 1, DFlash2Drafter::kRing, 0, dt, dp, err);
+            cudaFree(d_dummy_head);
+            if (!ok_head || !rej_draft) {
+                std::fprintf(stderr, "FAIL: expected draft() rejection when use_sliding_window=false and s > kRing\n");
+                return false;
+            }
+            std::fprintf(stderr, "[PASS] non-sliding-window draft() ring bound check: %s\n", err.c_str());
         }
 
         // Create synthetic target embed & head (F32 on device)
