@@ -10,6 +10,9 @@
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "strata/gpu/runtime.hpp"
+#endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #endif
@@ -762,6 +765,7 @@ void Qwen4::assign_scratch() {
 void Qwen4::reset_call() {
     ple_prepared_rows_ = 0;
     ple_wait_needed_ = false;
+    gr_deferred_write_ = false;
     df2_row_off_ = 0;
 }
 
@@ -781,7 +785,7 @@ void Qwen4::shift_rows(ptrdiff_t by) {
 void Qwen4::begin_step(const int32_t* tokens, int n) {
     if (df2_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
     if (!has_ple_ || !runs(ple_layer_)) return;
-    prepare_ple(tokens, n, n >= kStageRows);
+    prepare_ple(tokens, n, n >= kStageRows, n < kStageRows);
     ple_prepared_rows_ = n;
 }
 
@@ -805,6 +809,12 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         if (w.inject.p && out_inj) lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
         q4_gr_silu_quant(gr_lo_, q_up ? q8_ : nullptr, hc_lr_, hc_, n, st_);
     }
+#if defined(STRATA_GPU_METAL)
+    if (q_up && w.up.scale == 1.0f && opt_.metal_optimize &&
+        q4_gr_up_gate_mean_quant(w.up.p, (int) w.up.type, q8_, gr_xn_, out_mixed, out_xq, n_embd_, hc_, hc_lr_, n, st_)) {
+        return;
+    }
+#endif
     lin(w.up, gr_lo_, gr_gate_, n, q_up ? q8_ : nullptr);
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
 }
@@ -829,13 +839,19 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
         if (w.inject.p && out_inj) lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
         q4_gr_silu_quant(gr_lo_, q_up ? q8_ : nullptr, hc_lr_, hc_, n, st_);
     }
+#if defined(STRATA_GPU_METAL)
+    if (q_up && w.up.scale == 1.0f && opt_.metal_optimize &&
+        q4_gr_up_gate_mean_quant(w.up.p, (int) w.up.type, q8_, gr_xn_, out_mixed, out_xq, n_embd_, hc_, hc_lr_, n, st_)) {
+        return;
+    }
+#endif
     lin(w.up, gr_lo_, gr_gate_, n, q_up ? q8_ : nullptr);
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
 }
 
 // ---- PLE N-gram Engram (blk.1) ----
 
-void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream) {
+void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
     if (ple_inflight_) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
@@ -898,9 +914,20 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream) {
         for (int t = first_save; t < n; ++t) rg[(size_t) ((pos_ + t) & (kPleRing - 1))] = cur[(size_t) t];
     }
 
+#if defined(STRATA_GPU_METAL)
+    // On unified memory, begin_step() runs immediately after cudaStreamSynchronize(st_), so small
+    // PLE embeddings can be written directly into ple_emb_'s shared host view with zero copy2/event sync.
+    float* direct_dst = (direct_metal && n < kStageRows && !async_stream)
+                            ? static_cast<float*>(gpu::host_view(ple_emb_))
+                            : nullptr;
+#else
+    (void) direct_metal;
+    float* direct_dst = nullptr;
+#endif
+    float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
-        float* dst = h_ple_emb_ + (size_t) t * (size_t) ple_dim_;
+        float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
         for (int h = 0; h < ple_n_heads_; ++h) {
             const uint8_t* src = ple_table_ + (size_t) idx[h] * ple_row_bytes_;
             type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
@@ -908,6 +935,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream) {
     };
     if (n >= 4 && workers_) workers_->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
+
+    if (direct_dst) {
+        ple_inflight_ = false;
+        ple_wait_needed_ = false;
+        return;
+    }
 
     const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
     if (n < kStageRows) {
@@ -1614,18 +1647,26 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
     const bool q8 = codes_read();
 
+    const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block)));
     // Always update QSA indexer raw ring and pooled keys (even while pos+n <= 2051) so later long context has all pools!
     if (B.idx_block > 0) {
+#if defined(STRATA_GPU_METAL)
+        if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
+        else lin(B.idx_k_proj, xn_, idx_kraw_, n);
+#else
         lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         idx_store_pool(B, pos, n);
+#endif
     }
 
     lin(B.wq, xn_, qg_, n, xq_);
+#if defined(STRATA_GPU_METAL)
+    if (B.idx_block > 0) idx_store_pool(B, pos, n);
+#endif
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     attn_store(B, pos, n);
 
-    const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block)));
     const Kvq8 kq8 = q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{};
     const Kvq8 vq8 = q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{};
     const uint16_t* kc = q8 ? nullptr : B.keys;
@@ -1804,11 +1845,15 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
 
 void Qwen4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
+    if (il == lo_) gr_deferred_write_ = false;
+    const bool deferred = gr_deferred_write_;
+    gr_deferred_write_ = false;
     if (B.has_ple) {
         ple(B, n);
         dbg("ple", il, r_, hc_dim_);
     }
-    gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, n);
+    if (deferred) gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, xq_, gr_inj_attn_, n);
+    else gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, n);
     dbg("attn_in", il, xn_, n_embd_);
     if (B.gdn) gdn(B, n);
     else attn(B, il, pos_, n);
@@ -1819,6 +1864,17 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 }
 
 void Qwen4::layer_tail(Layer&, int il, int n) {
+#if defined(STRATA_GPU_METAL)
+    // Inside a whole-pass recording, defer the FFN residual write into the next layer's hc_attn
+    // gr_read_after_write (eliminating 1 kernel dispatch, 1 memory barrier, and 1 full r_ round-trip per layer).
+    const bool can_defer = whole_rec_ && !opt_.dump && il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
+                           !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+                             df2_tap_slot_[(size_t) il] >= 0);
+    if (can_defer) {
+        gr_deferred_write_ = true;
+        return;
+    }
+#endif
     q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
     dbg("l_last", il, r_, hc_dim_);
     if (df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
@@ -1992,35 +2048,59 @@ bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
 
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+#if defined(STRATA_GPU_METAL)
+    const bool q_down = (!std::isfinite(clamp_shexp_[(size_t) il]) || clamp_shexp_[(size_t) il] <= 0.f) &&
+                        n < kStageRows && L.sh_down.p &&
+                        L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 && (n_ff_shexp_ % 32 == 0);
+    if (q_down) {
+        kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff_shexp_, n, st_);
+        lin(L.sh_down, h_, fo_, n, q8_);
+    } else {
+        swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+        lin(L.sh_down, h_, fo_, n);
+    }
+    q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
+#else
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
     lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+#endif
 }
 
 // ---- 4-Stream MTP Draft Block (blk.40) ----
 
-void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n) {
-    if (!ev_hr_) {
-        cudaEvent_t ev = nullptr;
-        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-        ev_hr_ = ev;
-    } else {
-        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
-    }
+void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal) {
     const size_t e = (size_t) n_embd_;
-    const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
-    if (n >= 64 && workers_) {
-        for (int t = 0; t < n; ++t)
-            if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(row + t))
-                throw std::runtime_error("a token id is outside the vocabulary");
-        workers_->run(n, one);
+#if defined(STRATA_GPU_METAL)
+    float* direct_cur = (synced_metal && n < kStageRows) ? static_cast<float*>(gpu::host_view(cur_)) : nullptr;
+#else
+    (void) synced_metal;
+    float* direct_cur = nullptr;
+#endif
+    if (direct_cur) {
+        for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
     } else {
-        for (int t = 0; t < n; ++t) one(t);
+        if (!ev_hr_) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            ev_hr_ = ev;
+        } else {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        }
+        const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
+        if (n >= 64 && workers_) {
+            for (int t = 0; t < n; ++t)
+                if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(row + t))
+                    throw std::runtime_error("a token id is outside the vocabulary");
+            workers_->run(n, one);
+        } else {
+            for (int t = 0; t < n; ++t) one(t);
+        }
+        if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
+        else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
     }
-    if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
-    else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
-    ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
 
     // gr_xn_ is sized >= max(buf_rows_, 2) * hc_dim_, holding n * hc_ rows of 2*n_embd_ floats when n <= max(1, buf_rows_/2).
     // lin() enters the prompt MMQ path whenever rows >= kStageRows, which requires prompt/work buffers not to be lent
@@ -2069,22 +2149,33 @@ void Qwen4::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
-    draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1);
+    draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
     moe_router(L, 1);
-    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+#if defined(STRATA_GPU_METAL)
+    const bool draft_card = all_cached() && card_moe(1) && L.card != 0 &&
+                            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.d_type);
+#else
+    const bool draft_card = false;
+#endif
+    if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
     tok_ = nullptr;
-    if (moe(L, n_layer_, 1)) moe_add(1);
+    if (!(draft_card && moe_card(L, n_layer_, 1))) {
+        if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        if (moe(L, n_layer_, 1)) moe_add(1);
+    }
     q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
     // Save raw 4-stream residual for next chained draft step (i + 1)
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
-    gr_read(d_hc_head_, r_, xn_, nullptr, nullptr, 1);
+    gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
     Dev head = output_;
     head.n_out = Engine::draft_rows();
-    lin(head, xn_, logits_, 1);
+    lin(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);
 }
 

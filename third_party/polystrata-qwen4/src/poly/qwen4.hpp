@@ -169,7 +169,7 @@ private:
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n);
 
-    void prepare_ple(const int32_t* tokens, int n, bool async_stream);
+    void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
@@ -187,7 +187,7 @@ private:
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
-    void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n);
+    void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
 
@@ -235,6 +235,7 @@ private:
     int ple_prepared_rows_ = 0;
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
+    bool gr_deferred_write_ = false;
 
     // Image rotary axes
     int32_t* axes_ = nullptr;

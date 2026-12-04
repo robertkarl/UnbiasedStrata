@@ -133,4 +133,17 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0);
 
+#if defined(STRATA_GPU_METAL)
+/// Fused shared-expert scalar gate + in-place scale: for each row t in [0, rows), computes
+/// s = sigmoid(dot(w_gate, xn[t])) and scales fo[t, :] *= s in one launch.
+void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_embd, int rows, void* stream);
+
+/// Fused GR up-projection + sigmoid gate + hc-stream mean + optional Q8_1 quantization on Metal:
+/// replaces lin(w_up, gr_lo, gr_gate, rows, q_up) + q4_gr_gate_mean_quant(gr_xn, gr_gate, out, out_xq, ...).
+/// Supported for hc == 4, hc_lr == 256, rows in 1..8, n_embd % 32 == 0, w_type in {Q6_K (14), Q8_0 (8), Q4_K (12)}.
+/// Returns true if launched, false to fall back to separate lin + q4_gr_gate_mean_quant.
+bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
+                              float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
+#endif
+
 }  // namespace strata::poly
