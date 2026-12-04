@@ -2023,12 +2023,19 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
     ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
 
     // gr_xn_ is sized >= max(buf_rows_, 2) * hc_dim_, holding n * hc_ rows of 2*n_embd_ floats when n <= max(1, buf_rows_/2).
+    // lin() enters the prompt MMQ path whenever rows >= kStageRows, which requires prompt/work buffers not to be lent
+    // to the expert cache. When prompt_lent_ || work_lent_ (e.g. a prompt of < kStageRows tokens or keep() on an 8-16 GB
+    // card), keep each lin() call strictly below kStageRows (chunked by <= 8, matching native_mmvq's 8-row tile).
     q4_mtp_eh_concat(cur_, h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, n, rms_eps_, st_);
-    if (n * hc_ <= rows_) {
-        lin(d_proj_, gr_xn_, r_, n * hc_);
+    const int total_s = n * hc_;
+    if (total_s <= rows_ && !(prompt_lent_ || work_lent_)) {
+        lin(d_proj_, gr_xn_, r_, total_s);
     } else {
-        for (int s = 0; s < n * hc_; ++s)
-            lin(d_proj_, gr_xn_ + (size_t) s * (size_t) (2 * n_embd_), r_ + (size_t) s * e, 1);
+        const int chunk = std::max(1, std::min({8, kStageRows - 1, rows_}));
+        for (int s = 0; s < total_s; s += chunk) {
+            const int ms = std::min(chunk, total_s - s);
+            lin(d_proj_, gr_xn_ + (size_t) s * (size_t) (2 * n_embd_), r_ + (size_t) s * e, ms);
+        }
     }
     gr_read(blocks_[(size_t) n_layer_].hc_attn, r_, xn_, xq_, gr_inj_attn_, n);
 }
