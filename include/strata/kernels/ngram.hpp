@@ -54,7 +54,7 @@ inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;             // the 
 /// THE FORMATS OF THE TABLE, ONE ROW EACH. A table type is one entry here (its GGUF type name, the bytes of one
 /// 160-value row, how to turn a row into floats) and nothing else: `PleTable::open`, `format()`, the reader's row size,
 /// the error string and the buffers' size all read this list, so a new format cannot be in one switch and missing from
-/// another. A row is always `PLE_HEAD_DIM` = 160 values = 5 blocks of 32 for the block formats.
+/// another. QFN has five 32-value blocks per row and Qwen4-35B-A3B has four.
 enum class PleFormat : uint8_t { IQ4_NL, Q5_0, F8_E4M3, Q5_1, Q8_0, Q4_0, BF16 };
 
 struct PleFormatInfo {
@@ -63,7 +63,11 @@ struct PleFormatInfo {
     const char* gguf_type;     ///< `TensorInfo::type_name()` of the table tensor ("I8" for F8_E4M3: GGUF has no FP8 type)
     uint32_t row_bytes;        ///< bytes of one 160-value row in the file
     bool needs_scale;          ///< the table has one scale in the GGUF metadata (`strata.ple.scale`), F8_E4M3 only
-    void (*dequant)(const uint8_t* row, float scale, float* out160);
+    void (*decode_row)(const uint8_t* row, float scale, float* out, int width);
+    uint32_t bytes_for_width(int width) const { return row_bytes / (PLE_HEAD_DIM / 32) * (width / 32); }
+    void dequant(const uint8_t* row, float scale, float* out, int width = PLE_HEAD_DIM) const {
+        decode_row(row, scale, out, width);
+    }
 };
 
 /// Every format, in the order of `PleFormat`; `ple_format_count()` entries.
@@ -91,6 +95,7 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos = PLE_EOS_TOKEN_ID;
 };
 PleConsts ple_artifact_consts();
 
@@ -124,18 +129,18 @@ int iq4nl_code(int code);
 ///     y[j + QK4_NL/2] = d * kvalues[qs[j] >> 4];
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
-void iq4nl_dequant_row(const uint8_t* row, float* out160);
+void iq4nl_dequant_row(const uint8_t* row, float* out, int width = PLE_HEAD_DIM);
 
 /// One FP8 row -> 160 floats: each byte an E4M3 value (the "fn" variant: no infinities, 0x7F/0xFF are NaN), times the
 /// table's one scale. This is the table as Qwen3.8-Flash-Next ships it (`...ngram_embedding.shard_k`, F8_E4M3, and
 /// `weight_scale`), kept byte for byte by tools/ple_fp8_pack.py; IQ4_NL is 8% off it per row.
-void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out160);
+void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out, int width = PLE_HEAD_DIM);
 
 /// One BF16 row -> 160 floats, EXACTLY: bfloat16 is the top half of a float32, so this is a shift and a copy with no
 /// rounding anywhere. It is the other published form of this same table - the full checkpoint stores
 /// `...ngram_embedding.shard_k` as BF16 (2 B a value, 102.4 GB), the source of record rather than a re-quantization.
 /// There is no scale, because BF16 values are the values.
-void bf16_dequant_row(const uint8_t* row, float* out160);
+void bf16_dequant_row(const uint8_t* row, float* out, int width = PLE_HEAD_DIM);
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
@@ -161,6 +166,7 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    int head_dim = PLE_HEAD_DIM;      ///< expected table width, 160 on QFN and 128 on Qwen4-35B-A3B
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every
@@ -178,11 +184,11 @@ public:
     /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` only prefetches.
     bool issue(const uint32_t* rows16);
-    bool collect(float* out2560, std::string& err);
+    bool collect(float* out, std::string& err);
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
     void wait_prefetches();
-    /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
+    /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (16 * head_dim floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
@@ -204,13 +210,13 @@ public:
     /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).
     const char* format() const;
 
-    /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
-    /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain
+    /// 16 row indices -> 16 * head_dim floats.  The gathered rows are flattened HEAD-SLOWEST: row h's values
+    /// occupy `out[h*head_dim, (h+1)*head_dim)`, which is what `ggml_get_rows` does and what makes the result a plain
     /// n_embd-wide vector for the block that consumes it.
-    void gather(const uint32_t* rows16, float* out2560) const;
+    void gather(const uint32_t* rows16, float* out) const;
 
-    /// One row -> 160 floats, for diagnostics and for the parity test's oracle comparison.
-    void read_row(uint32_t row, float* out160) const;
+    /// One row -> head_dim floats, for diagnostics and for the parity test's oracle comparison.
+    void read_row(uint32_t row, float* out) const;
 
     /// Bytes actually touched since `open`, for the "how often is it not ready" measurement P2.S4 asks for.
     uint64_t bytes_read() const;

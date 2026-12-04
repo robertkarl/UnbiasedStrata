@@ -266,6 +266,31 @@ int main(int argc, char** argv) {
               "another architecture is refused by name, by the reader and the guard");
     }
     {
+        const auto count = fixture::u32(p + "block_count", 41);
+        const auto mtp = fixture::u32(p + "nextn_predict_layers", 1);
+        auto q4 = with(with(full_keys(), count.key, &count), mtp.key, &mtp);
+        auto blocks = ratios(40, 4, 4);
+        blocks.push_back(4);
+        auto cr = fixture::u32s(p + "attention.compress_ratios", blocks);
+        q4 = with(q4, cr.key, &cr);
+        auto mask = fixture::u32s(p + "attention.recurrent_layers", {});
+        mask.elem = 7;  // GGUF BOOL
+        for (uint64_t ratio : blocks) mask.arr.push_back(ratio == 0);
+        q4 = with(q4, mask.key, &mask);
+        const Result r = run(d.path, q4);
+        check(r.read_err.empty() && r.g.n_layers == 40 && r.g.n_mtp_layers == 1 && !r.guard.empty(),
+              "qwen4exp counts a full-attention NextN block after the 40 trunk layers");
+        mask.arr.back() = 1;
+        check(has(run(d.path, with(q4, mask.key, &mask)).read_err, "recurrent_layers"),
+              "the recurrence mask cannot mark the MTP block as GDN");
+        cr.arr.back() = 0;
+        check(has(run(d.path, with(q4, cr.key, &cr)).read_err, "compress_ratios[40]"),
+              "the MTP block must use the QSA pooling ratio");
+        const auto invalid = fixture::u32(p + "nextn_predict_layers", 41);
+        check(has(run(d.path, with(q4, invalid.key, &invalid)).read_err, "nextn_predict_layers"),
+              "NextN cannot consume the whole trunk");
+    }
+    {
         // Qwen3.8-27B's own keys (qwen35, dense): the reader names the architecture, not the first qwen4exp key it
         // misses (which is what generate printed before the reader checked the name)
         const std::vector<fixture::Kv> dense = {

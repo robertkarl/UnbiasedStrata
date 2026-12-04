@@ -1,16 +1,34 @@
 // src/artifact/gguf_reader.cpp - the `strata-gguf` CLI.  The reader itself is header-only in
 // include/strata/artifact/gguf_reader.hpp; this file is just the entry point, so it cannot drift
 // from the library it exercises.
-#include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/family_layout.hpp"
 
 #ifndef STRATA_GGUF_MAIN_DISABLED
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::printf("usage: gguf_reader <file.gguf> [--check]\n");
+    if (argc < 2 || argc > 3 || (argc == 3 && std::string(argv[2]) != "--layout" && std::string(argv[2]) != "--check")) {
+        std::printf("usage: strata-gguf <file.gguf> [--check | --layout]\n");
         return 2;
     }
     const bool check = (argc > 2 && std::string(argv[2]) == "--check");
     try {
+        if (argc == 3 && std::string(argv[2]) == "--layout") {
+            const auto model = strata::GgufModel::open(argv[1]);
+            strata::core::ModelGeometry geometry;
+            int64_t top_k = 0;
+            size_t checked = 0;
+            std::string err;
+            if (!strata::core::geometry_from_gguf(model.meta(), geometry, top_k, err) ||
+                !strata::core::check_gguf_layout(model, geometry, err, &checked)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return 1;
+            }
+            std::printf("%s: %lld trunk + %lld MTP layers, hidden %lld, %lld of %lld experts per token\n",
+                        strata::model_family_arch(geometry.family), (long long) geometry.n_layers,
+                        (long long) geometry.n_mtp_layers, (long long) geometry.n_embd, (long long) top_k,
+                        (long long) geometry.n_expert);
+            std::printf("layout: %zu tensors checked across %zu shard(s)\n", checked, model.size());
+            return 0;
+        }
         strata::GgufFile g(argv[1]);
         std::printf("%s\n", argv[1]);
         std::printf("  version %u   tensors %zu   metadata %zu   data_start %llu   size %llu\n", g.version(),

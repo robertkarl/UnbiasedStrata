@@ -644,7 +644,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     const std::string p = "qwen4exp.";
     std::string err;
     // an integer key into `out`: present and positive, or absent and not `required`
-    auto read_int = [&](const char* key, int64_t& out, bool required) {
+    auto read_int = [&](const char* key, int64_t& out, bool required, int64_t minimum = 1) {
         const MetaValue* v = f.get(p + key);
         if (!v) {
             if (required) err = "missing " + p + key;
@@ -654,8 +654,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             err = p + key + " is not an integer";
             return false;
         }
-        if ((int64_t) v->u <= 0) {
-            err = p + key + " = " + std::to_string((int64_t) v->u) + ", it must be positive";
+        if ((int64_t) v->u < minimum) {
+            err = p + key + " = " + std::to_string((int64_t) v->u) + (minimum == 0 ? ", it must be non-negative" : ", it must be positive");
             return false;
         }
         out = (int64_t) v->u;
@@ -691,6 +691,24 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // llama.cpp counts NextN blocks in block_count and in the per-layer arrays.
+    const int64_t block_count = g.n_layers;
+    if (!read_int("nextn_predict_layers", g.n_mtp_layers, false, 0)) return err;
+    if (g.n_mtp_layers >= block_count)
+        return p + "nextn_predict_layers must be smaller than block_count";
+    g.n_layers = block_count - g.n_mtp_layers;
+    if (g.qsa_interval < 2 || g.n_layers % g.qsa_interval)
+        return p + "full_attention_interval must be at least 2 and divide the trunk layer count";
+    auto full_attention = [&](int64_t layer) { return layer >= g.n_layers || core::is_qsa_layer(g, layer); };
+    if (const MetaValue* v = f.get(p + "attention.recurrent_layers")) {
+        if (v->type != MetaType::ARRAY || v->elem != MetaType::BOOL || v->items.size() != (size_t) block_count ||
+            v->count != (uint64_t) block_count)
+            return p + "attention.recurrent_layers must list one boolean per block";
+        for (int64_t l = 0; l < block_count; ++l)
+            if ((v->items[(size_t) l].u != 0) == full_attention(l))
+                return p + "attention.recurrent_layers disagrees with the layer layout at block " + std::to_string(l);
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -702,6 +720,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                ": the shared expert is read with the routed experts' width";
+    g.n_ff_shexp = ff_shexp;
     if (const MetaValue* v = f.get(p + "attention.layer_norm_rms_epsilon")) {
         if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
@@ -711,6 +730,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         g.n_vocab = (int64_t) v->count;
     }
 
+    if (g.ssm_v_heads % g.ssm_k_heads != 0) return p + "ssm.time_step_rank is not a multiple of ssm.group_count";
     if (g.n_head % g.n_head_kv != 0)
         return p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
                std::to_string(g.n_head_kv);
@@ -728,14 +748,14 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) block_count || v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(block_count) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        for (int64_t l = 0; l < block_count && !given; ++l) given = v->items[(size_t) l].u != 0;
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {
@@ -747,12 +767,12 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             return {};
         }
         int64_t block = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = 0; l < block_count; ++l) {
             const int64_t r = (int64_t) v->items[(size_t) l].u;
-            if ((r != 0) != core::is_qsa_layer(g, l) || r < 0 || (block && r && r != block))
+            if ((r != 0) != full_attention(l) || r < 0 || (block && r && r != block))
                 return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
                        ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
-                       std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
+                       std::to_string(l) + (full_attention(l) ? " full attention" : " linear attention") +
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
             if (r) block = r;
         }
@@ -771,6 +791,7 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         int64_t core::ModelGeometry::*field;
     };
     const Pin pins[] = {
+        {"nextn_predict_layers", &core::ModelGeometry::n_mtp_layers},
         {"block_count", &core::ModelGeometry::n_layers},
         {"embedding_length", &core::ModelGeometry::n_embd},
         {"full_attention_interval", &core::ModelGeometry::qsa_interval},
@@ -779,6 +800,7 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         {"ssm.time_step_rank", &core::ModelGeometry::ssm_v_heads},
         {"ssm.conv_kernel", &core::ModelGeometry::ssm_d_conv},
         {"ssm.inner_size", &core::ModelGeometry::ssm_value_dim},
+        {"GDN convolution channels", &core::ModelGeometry::ssm_conv_channels},
         {"attention.head_count", &core::ModelGeometry::n_head},
         {"attention.head_count_kv", &core::ModelGeometry::n_head_kv},
         {"attention.key_length", &core::ModelGeometry::head_dim},
@@ -790,6 +812,7 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         {"hyper_connection.count", &core::ModelGeometry::hc},
         {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
         {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
+        {"expert_shared_feed_forward_length", &core::ModelGeometry::n_ff_shexp},
     };
     for (const Pin& pin : pins)
         if (g.*pin.field != c.*pin.field)

@@ -14,7 +14,7 @@ namespace strata {
 
 enum class ModelFamily {
     Unknown = 0,
-    Qwen4Exp,    ///< Qwen3.8-Flash-Next and its fine-tunes / pruned variants (Swift 1.5, the Coder)
+    Qwen4Exp,    ///< Qwen3.8-Flash-Next, its variants, and Qwen4-35B-A3B (different geometry)
     Qwen35Moe,   ///< Qwen3.6-35B-A3B (Unsloth's MTP GGUFs): plain pre-norm residual, dense attention, nextn MTP block
 };
 

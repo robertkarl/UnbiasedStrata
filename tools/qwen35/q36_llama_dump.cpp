@@ -11,6 +11,7 @@
 //   --tokens and --force also take @FILE: the comma-separated ids read from that file.
 //   --force feeds that continuation instead of the greedy ids (teacher forcing); --dump-full-logits writes every
 //   step's logits (f32, [step][vocab]).
+//   --dump-ple FILE writes qwen4exp's gathered ple_embd as [processed token][n_embd] f32.
 //   --prompt is tokenized with special tokens parsed and no BOS added (Qwen adds none).
 #include "llama.h"
 #include <thread>
@@ -27,12 +28,29 @@
 namespace {
 struct Capture {
     int n_embd = 0, n_layer = 0, n_tok = 0;
+    FILE* ple = nullptr;
+    size_t ple_rows = 0;
     std::map<int, std::vector<float>> layers;   // layer -> [n_tok][n_embd] of the current batch
 };
 
 bool on_tensor(struct ggml_tensor* t, bool ask, void* user) {
     auto* c = (Capture*) user;
     const char* name = ggml_get_name(t);
+    if (c->ple && std::strcmp(name, "ple_embd") == 0) {
+        if (ask) return true;
+        if (t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd || !ggml_is_contiguous(t)) {
+            std::fprintf(stderr, "unexpected ple_embd shape or type\n");
+            std::exit(1);
+        }
+        std::vector<float> values(ggml_nelements(t));
+        ggml_backend_tensor_get(t, values.data(), 0, ggml_nbytes(t));
+        if (std::fwrite(values.data(), sizeof(float), values.size(), c->ple) != values.size()) {
+            std::perror("writing ple_embd");
+            std::exit(1);
+        }
+        c->ple_rows += values.size() / c->n_embd;
+        return true;
+    }
     if (std::strncmp(name, "l_out-", 6) != 0) return ask ? false : true;
     if (ask) return true;
     const int il = std::atoi(name + 6);
@@ -67,7 +85,7 @@ std::vector<int> parse_ids(const std::string& arg) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, prompt, tokens, dump_layers, dump_logits, force, dump_full;
+    std::string model, prompt, tokens, dump_layers, dump_logits, force, dump_full, dump_ple;
     int n_gen = 64, ngl = 99;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i], v = argv[i + 1];
@@ -76,6 +94,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") tokens = v;
         else if (a == "--n") n_gen = std::atoi(v.c_str());
         else if (a == "--ngl") ngl = std::atoi(v.c_str());
+        else if (a == "--dump-ple") dump_ple = v;
         else if (a == "--dump-layers") dump_layers = v;
         else if (a == "--dump-logits") dump_logits = v;
         else if (a == "--force") force = v;
@@ -124,6 +143,10 @@ int main(int argc, char** argv) {
     cp.cb_eval_user_data = &cap;
     llama_context* ctx = llama_init_from_model(mdl, cp);
     if (!ctx) { std::fprintf(stderr, "cannot create the context\n"); return 1; }
+    if (!dump_ple.empty() && !(cap.ple = std::fopen(dump_ple.c_str(), "wb"))) {
+        std::perror(dump_ple.c_str());
+        return 1;
+    }
     FILE* fl = dump_layers.empty() ? nullptr : std::fopen(dump_layers.c_str(), "wb");
     FILE* fg = dump_logits.empty() ? nullptr : std::fopen(dump_logits.c_str(), "wb");
     FILE* ff = dump_full.empty() ? nullptr : std::fopen(dump_full.c_str(), "wb");
@@ -169,6 +192,10 @@ int main(int argc, char** argv) {
     std::printf("gen:");
     for (int t : gen) std::printf(" %d", t);
     std::printf("\n");
+    if (cap.ple && (std::fclose(cap.ple) != 0 || cap.ple_rows != ids.size() + gen.size() - 1)) {
+        std::fprintf(stderr, "incomplete ple_embd dump (%zu rows)\n", cap.ple_rows);
+        return 1;
+    }
     if (fl) std::fclose(fl);
     if (fg) std::fclose(fg);
     if (ff) std::fclose(ff);

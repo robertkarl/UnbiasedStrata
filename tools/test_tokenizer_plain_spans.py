@@ -39,6 +39,18 @@ def tokenizer(cls=ST.Tokenizer, specials=True, merges=False):
     return cls(tokens, rules, types)
 
 
+class Qwen4Tokenizer(unittest.TestCase):
+    def test_whole_piece_before_merges(self):
+        # The published tokenizer has unmergeable whole pieces such as 俱乐部.
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + ["club", "12", "lu"]
+        merges = ["l u"]
+        qwen4 = ST.Tokenizer(tokens, merges, pre="qwen4")
+        qwen35 = ST.Tokenizer(tokens, merges, pre="qwen35")
+        self.assertEqual(qwen4.encode("club12"), [256, ord("1"), ord("2")])
+        self.assertEqual(qwen35.encode("club"), [ord("c"), 258, ord("b")])
+        self.assertEqual(qwen4.encode("plum"), [ord("p"), 258, ord("m")])
+
+
 class PlainSpans(unittest.TestCase):
     def test_boundaries_overlaps_order_and_no_input_mutation(self):
         text = "🙂 a<think>literal</think> b<|im_start|>x<|im_end|><think>z"

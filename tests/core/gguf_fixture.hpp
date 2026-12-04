@@ -90,6 +90,10 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
             put32(4);
             put64(k.arr.size());
             for (uint64_t x : k.arr) put32((uint32_t) x);
+        } else if (k.type == 9 && k.elem == 7) {
+            put32(7);
+            put64(k.arr.size());
+            for (uint64_t x : k.arr) b.push_back(x != 0);
         } else if (k.type == 9 && k.elem == 8) {
             put32(8);
             put64(k.sarr.size());

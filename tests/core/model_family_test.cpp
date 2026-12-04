@@ -78,6 +78,8 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     if (std::string(arch) == "qwen35moe") {
         kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
     } else {
+        if (d.nextn) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
+        kv.push_back(fixture::u32(p + "rope.dimension_count", std::min<uint64_t>(64, d.idx_key)));
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
         kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
         kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
@@ -115,30 +117,7 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     strata::core::ModelGeometry g;
     int64_t k = 0;
     std::string err;
-    if (std::string(arch) == "qwen35moe") {
-        if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
-    } else {
-        // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
-        g.n_layers = (int64_t) d.block_count;
-        g.n_embd = (int64_t) d.embd;
-        g.n_head = (int64_t) d.heads;
-        g.n_head_kv = (int64_t) d.heads_kv;
-        g.head_dim = (int64_t) d.key_len;
-        g.n_expert = (int64_t) d.experts;
-        g.n_ff = (int64_t) d.ff;
-        g.n_ff_shexp = (int64_t) d.ff_sh;
-        g.ssm_d_conv = (int64_t) d.conv;
-        g.ssm_state_size = (int64_t) d.state;
-        g.ssm_k_heads = (int64_t) d.groups;
-        g.ssm_v_heads = (int64_t) d.v_heads;
-        g.ssm_value_dim = (int64_t) d.inner;
-        g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
-        g.hc = (int64_t) d.hc;
-        g.hc_lr = (int64_t) d.hc_lr;
-        g.idx_q_heads = (int64_t) d.idx_heads;
-        g.idx_key_dim = (int64_t) d.idx_key;
-        g.n_vocab = (int64_t) vocab;
-    }
+    if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     std::vector<Tensor> ts = tensors_of(g);
     if (mutate) mutate(ts);
     const fs::path model = dir / (std::string(arch) + "-tiny.gguf");
@@ -157,7 +136,6 @@ int real_model(const std::string& any) {
                     arch.empty() ? "ok" : arch.c_str(),
                     strata::check_engine_architecture(m.meta()).empty() ? "runs"
                                                                          : strata::check_engine_architecture(m.meta()).c_str());
-        if (!arch.empty()) return 1;
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
@@ -168,7 +146,7 @@ int real_model(const std::string& any) {
         std::printf("  family %s: layers %lld (+%lld MTP), hidden %lld, attention %lld/%lld x %lld every %lld, GDN K %lld"
                     " V %lld x %lld conv %lld (%lld), MoE %lld experts top-%lld FF %lld shared %lld, hc %lld, indexer"
                     " %lld, vocab %lld\n",
-                    strata::model_family_title(g.family), (long long) g.n_layers, (long long) g.n_mtp_layers,
+                    strata::model_family_arch(g.family), (long long) g.n_layers, (long long) g.n_mtp_layers,
                     (long long) g.n_embd, (long long) g.n_head, (long long) g.n_head_kv, (long long) g.head_dim,
                     (long long) g.qsa_interval, (long long) g.ssm_k_heads, (long long) g.ssm_v_heads,
                     (long long) g.ssm_state_size, (long long) g.ssm_conv_channels, (long long) g.ssm_d_conv,
@@ -286,6 +264,26 @@ int main(int argc, char** argv) {
                 if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }
         });
         check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
+
+        Dims q4 = kTinyFlash;
+        ++q4.block_count;
+        q4.nextn = 1;
+        // Mixed packing is legal. Keep separate weights on the other layers.
+        e = layout_error(d.path, "qwen4exp", q4, 16, [](std::vector<Tensor>& ts) {
+            std::erase_if(ts, [](const Tensor& t) {
+                return t.name == "blk.0.attn_qkv.weight" || t.name == "blk.0.attn_gate.weight" ||
+                       t.name == "blk.0.ssm_beta.weight" || t.name == "blk.0.ssm_alpha.weight" ||
+                       t.name == "blk.8.hc_attn_down.weight" || t.name == "blk.8.hc_attn_inject.weight";
+            });
+            ts.push_back({"blk.0.attn_qkv_gate.weight", {64, 96}, F32, 1});
+            ts.push_back({"blk.0.ssm_beta_alpha.weight", {64, 8}, F32, 1});
+            ts.push_back({"blk.8.hc_attn_down_inject.weight", {128, 10}, F32, 1});
+        });
+        check(e.empty(), "Qwen4 merged GDN and MTP projections pass the layout: " + e);
+        e = layout_error(d.path, "qwen4exp", q4, 16, [](std::vector<Tensor>& ts) {
+            std::erase_if(ts, [](const Tensor& t) { return t.name == "blk.8.indexer.k_proj.weight"; });
+        });
+        check(e == "missing blk.8.indexer.k_proj.weight", "Qwen4 MTP requires the QSA indexer");
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

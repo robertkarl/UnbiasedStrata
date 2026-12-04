@@ -7,6 +7,7 @@
 // Every row the synthetic table holds encodes its own index, so a wrong offset, a straddle mishandled or a
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
 #include "strata/kernels/ngram.hpp"
+#include "strata/artifact/ple_metadata.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
 
@@ -112,7 +113,8 @@ uint32_t gguf_type_id(const char* name) {
 }
 
 // `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
-std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0) {
+std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0,
+                               int head_dim = k::PLE_HEAD_DIM) {
     const std::string path = dir + "/ple_format_selftest.gguf";
     std::ofstream out(path, std::ios::binary);
     if (!out) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return {}; }
@@ -133,23 +135,25 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
     }
     head += str("per_layer_token_embd.weight") + le(2u, 4);
-    head += le((uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
+    head += le((uint64_t) head_dim, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
     head += le(gguf_type_id(f.name), 4) + le(0ull, 8);
     while (head.size() % 32) head += '\0';
     out.write(head.data(), (std::streamsize) head.size());
-    std::vector<uint8_t> r(f.row_bytes);
+    const uint32_t bytes = f.bytes_for_width(head_dim);
+    std::vector<uint8_t> r(bytes);
     for (uint32_t i = 0; i < rows; ++i) {
-        expected_row(i, f.row_bytes, r.data());
-        out.write((const char*) r.data(), (std::streamsize) f.row_bytes);
+        expected_row(i, bytes, r.data());
+        out.write((const char*) r.data(), (std::streamsize) bytes);
     }
     out.close();
     return out ? path : std::string();
 }
 
-void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows) {
+void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, int head_dim) {
+    const uint32_t bytes = f.bytes_for_width(head_dim);
     CHECK(gguf_type_id(f.name) != 0xFFFFFFFFu, "%s: no GGUF type id in this test", f.name);
-    CHECK(f.row_bytes > 0 && f.row_bytes <= (uint32_t) k::PLE_ROW_BYTES_MAX, "%s: row_bytes %u out of range", f.name, f.row_bytes);
-    const std::string path = write_format_table(dir, f, rows);
+    CHECK(bytes > 0 && bytes <= (uint32_t) k::PLE_ROW_BYTES_MAX, "%s: row_bytes %u out of range", f.name, bytes);
+    const std::string path = write_format_table(dir, f, rows, 0, head_dim);
     if (path.empty()) { CHECK(false, "%s: no table was written", f.name); return; }
     std::mt19937 rng(13);
     std::vector<uint32_t> want(rows);
@@ -162,32 +166,33 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
         std::string err;
         k::PleIoOptions io;
         io.mode = mode;
+        io.head_dim = head_dim;
         io.max_inflight = 8;
         io.cache_rows = 0;
         CHECK(t.open(path, err, io), "%s: open in %s mode: %s", f.name, name, err.c_str());
         if (g_fail) break;
         CHECK(std::strcmp(t.format(), f.name) == 0, "%s: format() says \"%s\"", f.name, t.format());
         CHECK(t.rows() == rows, "%s: rows %llu, not %u", f.name, (unsigned long long) t.rows(), rows);
-        std::vector<uint8_t> raw(f.row_bytes);
-        float got[k::PLE_HEAD_DIM], ref[k::PLE_HEAD_DIM];
+        std::vector<uint8_t> raw(bytes);
+        std::vector<float> got(head_dim), ref(head_dim);
         for (uint32_t r : want) {
-            t.read_row(r, got);
-            expected_row(r, f.row_bytes, raw.data());
-            f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
-            if (std::memcmp(got, ref, sizeof got) != 0) {
+            t.read_row(r, got.data());
+            expected_row(r, bytes, raw.data());
+            f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref.data(), head_dim);
+            if (std::memcmp(got.data(), ref.data(), head_dim * sizeof(float)) != 0) {
                 CHECK(false, "%s: %s: row %u differs from the format's own dequantizer", f.name, name, r);
                 break;
             }
         }
         // the 16-row path a token takes, one batch
-        float tok[16 * k::PLE_HEAD_DIM];
+        std::vector<float> tok(16 * head_dim);
         uint32_t rows16[16];
         for (int h = 0; h < 16; ++h) rows16[h] = want[(size_t) h + 2];
-        t.gather(rows16, tok);
+        t.gather(rows16, tok.data());
         for (int h = 0; h < 16; ++h) {
-            expected_row(rows16[h], f.row_bytes, raw.data());
-            f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
-            CHECK(std::memcmp(tok + (size_t) h * k::PLE_HEAD_DIM, ref, sizeof ref) == 0, "%s: %s: gather head %d differs", f.name, name, h);
+            expected_row(rows16[h], bytes, raw.data());
+            f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref.data(), head_dim);
+            CHECK(std::memcmp(tok.data() + (size_t) h * head_dim, ref.data(), head_dim * sizeof(float)) == 0, "%s: %s: gather head %d differs", f.name, name, h);
         }
         // a prompt chunk: gather_batch over more rows than one prefetch window (4096), one of them past the table's end
         {
@@ -195,18 +200,18 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             std::vector<uint32_t> br(nr);
             for (size_t i = 0; i < nr; ++i) br[i] = want[i % want.size()];
             if (mode == k::PleIo::Mmap) br[5000] = rows + 7;   // out of range (mapped): zeros, as read_row gives
-            std::vector<float> bo(nr * k::PLE_HEAD_DIM);
+            std::vector<float> bo(nr * head_dim);
             std::string e2;
             CHECK(t.gather_batch(br.data(), nt, bo.data(), e2), "%s: %s: gather_batch: %s", f.name, name, e2.c_str());
             size_t bad = 0;
             for (size_t i = 0; i < nr && !g_fail; ++i) {
                 if (br[i] >= rows) {
-                    for (int d = 0; d < k::PLE_HEAD_DIM; ++d) bad += bo[i * k::PLE_HEAD_DIM + d] != 0.0f;
+                    for (int d = 0; d < head_dim; ++d) bad += bo[i * head_dim + d] != 0.0f;
                     continue;
                 }
-                expected_row(br[i], f.row_bytes, raw.data());
-                f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
-                bad += std::memcmp(bo.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0;
+                expected_row(br[i], bytes, raw.data());
+                f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref.data(), head_dim);
+                bad += std::memcmp(bo.data() + i * head_dim, ref.data(), head_dim * sizeof(float)) != 0;
             }
             CHECK(bad == 0, "%s: %s: gather_batch differs in %zu rows", f.name, name, bad);
         }
@@ -330,7 +335,8 @@ void all_formats_round_trip(const std::string& dir) {
         const k::PleFormatInfo& f = k::ple_formats()[i];
         CHECK((int) f.id == i, "%s: the table is not in PleFormat order", f.name);
         CHECK(k::ple_format_for_type(f.gguf_type) == &f, "%s: type lookup", f.name);
-        format_round_trip(dir, f, 2000);
+        format_round_trip(dir, f, 2000, k::PLE_HEAD_DIM);
+        format_round_trip(dir, f, 2000, 128);
     }
     CHECK(k::ple_format_for_type("Q6_K") == nullptr, "Q6_K must not be a PLE format");
     if (g_fail == 0) {
@@ -461,12 +467,13 @@ int selftest(const std::string& dir, uint32_t rb) {
 }
 
 int real(const std::string& gguf, int n_random, const std::string& tokens_path, uint32_t inflight, bool direct_first,
-         bool direct_only, bool sync_submit) {
+         bool direct_only, bool sync_submit, const strata::PleMetadata& ple, const std::string& oracle_path) {
     k::PleTable mm, direct;
     std::string err;
     k::PleIoOptions mo;
     mo.mode = k::PleIo::Mmap;
     k::PleIoOptions dopt;
+    if (ple.layer >= 0) mo.head_dim = dopt.head_dim = ple.head_dim;
     dopt.cache_rows = 0;                               // measure the SSD, not the cache
     dopt.max_inflight = inflight;
     dopt.io_thread = !sync_submit;
@@ -474,6 +481,10 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
     // live section on the same file forces the file system to keep cached and non-cached views coherent.
     if (!direct_only && !mm.open(gguf, err, mo)) { std::fprintf(stderr, "mmap open: %s\n", err.c_str()); return 2; }
     if (!direct.open(gguf, err, dopt)) { std::fprintf(stderr, "direct open: %s\n", err.c_str()); return 2; }
+    if (direct.rows() < ple.min_rows) {
+        std::fprintf(stderr, "PLE table is too small for the model's hash ranges\n");
+        return 2;
+    }
     std::vector<std::vector<uint32_t>> tickets;
     std::mt19937_64 rng(11);
     for (int t = 0; t < n_random / 16; ++t) {
@@ -481,6 +492,7 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
         for (auto& x : r) x = (uint32_t) (rng() % direct.rows());
         tickets.push_back(r);
     }
+    const size_t first_token = tickets.size();
     if (!tokens_path.empty()) {
         std::ifstream f(tokens_path);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -488,7 +500,11 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
         std::istringstream in(text);
         std::vector<int32_t> ids;
         for (int32_t v; in >> v;) ids.push_back(v);
-        const k::PleConsts C = k::ple_artifact_consts();
+        if (!in.eof() || ids.empty()) {
+            std::fprintf(stderr, "expected token IDs in %s\n", tokens_path.c_str());
+            return 2;
+        }
+        const k::PleConsts C = ple.layer >= 0 ? ple.hash : k::ple_artifact_consts();
         for (size_t i = 0; i < ids.size(); ++i) {
             const int32_t prev[2] = {i >= 2 ? ids[i - 2] : k::TOKEN_NULL, i >= 1 ? ids[i - 1] : k::TOKEN_NULL};
             std::vector<uint32_t> r(16);
@@ -496,9 +512,18 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
             tickets.push_back(r);
         }
     }
-    std::vector<float> a(k::NG_N_EMBD), b(k::NG_N_EMBD);
+    std::vector<float> a(k::PLE_N_HEADS * mo.head_dim), b(a.size()), reference(a.size());
+    std::ifstream oracle;
+    if (!oracle_path.empty()) {
+        oracle.open(oracle_path, std::ios::binary);
+        if (!oracle || tokens_path.empty()) {
+            std::fprintf(stderr, "--oracle needs an embedding dump and --tokens\n");
+            return 2;
+        }
+    }
     double t_mm = 0, t_dir = 0, t_issue = 0;
-    for (const auto& r : tickets) {
+    for (size_t i = 0; i < tickets.size(); ++i) {
+        const auto& r = tickets[i];
         for (int pass = 0; pass < 2; ++pass) {
             const bool do_direct = (pass == 0) == direct_first;
             const double t0 = now_us();
@@ -517,8 +542,23 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
                 t_dir += now_us() - t0;
             }
         }
+        if (oracle.is_open() && i >= first_token) {
+            const size_t bytes = reference.size() * sizeof(float);
+            if (!oracle.read(reinterpret_cast<char*>(reference.data()), bytes) ||
+                std::memcmp(reference.data(), b.data(), bytes)) {
+                std::fprintf(stderr, "llama.cpp PLE mismatch at token %zu\n", i - first_token);
+                return 1;
+            }
+        }
         if (!direct_only)
             CHECK(!std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), "token rows differ between mmap and direct");
+    }
+    if (oracle.is_open()) {
+        if (oracle.peek() != std::ifstream::traits_type::eof()) {
+            std::fprintf(stderr, "extra data in llama.cpp PLE dump\n");
+            return 1;
+        }
+        std::printf("llama.cpp PLE parity: %zu tokens x %zu floats, bit-identical\n", tickets.size() - first_token, a.size());
     }
     std::printf("tokens %zu: mmap %.1f us/token, direct %.1f us/token (issue on this thread %.1f us)\n%s\n",
                 tickets.size(), t_mm / (double) tickets.size(), t_dir / (double) tickets.size(),
@@ -530,7 +570,7 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string gguf, dir = std::filesystem::temp_directory_path().string(), tokens;
+    std::string gguf, model_path, oracle_path, dir = std::filesystem::temp_directory_path().string(), tokens;
     int rows = 20000;
     uint32_t inflight = 64;
     bool direct_first = false;
@@ -544,6 +584,8 @@ int main(int argc, char** argv) {
         else if (a == "--make-table" && i + 2 < argc) { make_path = argv[i + 1]; make_fmt = argv[i + 2]; i += 2; }
         else if (a == "--ram-time" && i + 1 < argc) ram_path = argv[++i];
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
+        else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--oracle" && i + 1 < argc) oracle_path = argv[++i];
         else if (a == "--gguf" && i + 1 < argc) gguf = argv[++i];
         else if (a == "--rows" && i + 1 < argc) rows = std::atoi(argv[++i]);
         else if (a == "--tokens" && i + 1 < argc) tokens = argv[++i];
@@ -551,7 +593,7 @@ int main(int argc, char** argv) {
         else if (a == "--direct-first") direct_first = true;
         else if (a == "--direct-only") direct_only = true;
         else if (a == "--sync") sync_submit = true;
-        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
+        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | (--model MODEL | --gguf SHARD2) [--rows N] [--tokens F] [--oracle F32]\n"); return 2; }
     }
     if (self) {
         // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
@@ -588,7 +630,23 @@ int main(int argc, char** argv) {
                     (now_us() - t0) / 1e6);
         return ok ? 0 : 1;
     }
-    if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, sync_submit);
+    strata::PleMetadata ple;
+    if (!model_path.empty()) {
+        try {
+            const auto model = strata::GgufModel::open(model_path);
+            strata::core::ModelGeometry geometry;
+            std::string err = strata::read_geometry(model.meta(), geometry);
+            if (err.empty()) err = strata::read_ple_metadata(model.meta(), geometry, ple);
+            if (!err.empty() || ple.layer < 0) throw std::runtime_error(err.empty() ? "model has no PLE" : err);
+            size_t shard = 0;
+            if (!model.find("per_layer_token_embd.weight", &shard)) throw std::runtime_error("missing PLE table");
+            gguf = model.shard(shard).path();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 2;
+        }
+    }
+    if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, sync_submit, ple, oracle_path);
     std::fprintf(stderr, "nothing to do\n");
     return 2;
 }

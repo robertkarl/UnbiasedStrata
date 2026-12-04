@@ -24,6 +24,8 @@ Rules: a file is added here when it is first downloaded for this fork, with its 
 or from `sha256sum` on the box; its status changes only with a measured result (a row in `README.md` "Measured" with its run directory in history). Models
 upstream lists but nobody here has run stay out of this table and are "present, unmeasured" in `README.md`.
 
+Qwen4-35B-A3B UD-IQ4_XS has native Engram parity and a llama.cpp decoder baseline. [Port status and reproduction commands](../bench/correctness/qwen4-35b-a3b.md)
+
 ## Request shapes a coding agent sends (step 7)
 
 `frontend/tests/shapes-real-engine.sh` against a live server: no `max_tokens`; `max_tokens` 32768 with a short

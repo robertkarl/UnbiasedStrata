@@ -3386,6 +3386,7 @@ int main(int argc, char** argv) {
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
     strata::core::ModelGeometry g;
+    strata::PleMetadata ple_meta;
     int64_t K = g.n_expert_used;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
@@ -3413,6 +3414,16 @@ int main(int argc, char** argv) {
                 if (!mismatch.empty()) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
+                }
+                if (!o.ple_gguf.empty()) {
+                    gerr = strata::read_ple_metadata(model_gguf, g, ple_meta);
+                    if (gerr.empty() && ple_meta.layer >= 0 &&
+                        (ple_meta.layer != 1 || ple_meta.conv_kernel != strata::kernels::PLE_CONV_KERNEL))
+                        gerr = "the PLE kernels require a four-tap convolution at block 1";
+                    if (!gerr.empty()) {
+                        std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
+                        return 1;
+                    }
                 }
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
@@ -3780,6 +3791,7 @@ int main(int argc, char** argv) {
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
+        if (ple_meta.layer >= 0) pio.head_dim = ple_meta.head_dim;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         const auto tpl = Clock::now();
@@ -3907,7 +3919,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        if (ple_table.rows() < ple_meta.min_rows) {
+            std::fprintf(stderr, "strata generate: PLE table is too small for the model's hash ranges\n");
+            return 1;
+        }
+        ss.ple.consts = ple_meta.layer >= 0 ? ple_meta.hash : strata::kernels::ple_artifact_consts();
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
