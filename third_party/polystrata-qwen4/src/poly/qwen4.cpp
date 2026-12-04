@@ -538,7 +538,15 @@ void Qwen4::alloc_caches() {
             if (B.idx_block > 0) {
                 B.idx_raw_ring = (float*) seq_alloc((size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float),
                                                     "QSA indexer raw ring");
-                B.idx_pool = (float*) kv_alloc((size_t) idx_dim_ * sizeof(float), B.idx_block);
+                if (ring > 0) {
+                    // Under --kv-resident, kv_alloc() caps reservations to opt_.kv_resident rows, whereas QSA
+                    // pools and scores every block across the full opt_.max_context (512 B per 4-token block).
+                    const size_t n_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
+                    B.idx_pool = (float*) seq_alloc(n_blocks * (size_t) idx_dim_ * sizeof(float),
+                                                    "QSA indexer pool (streamed KV)");
+                } else {
+                    B.idx_pool = (float*) kv_alloc((size_t) idx_dim_ * sizeof(float), B.idx_block);
+                }
             }
         }
     }
@@ -1536,7 +1544,8 @@ void Qwen4::attn_stream_dense(Block& B, int il, int64_t pos, int n, const float*
 }
 
 // --kv-resident + QSA sparse: gather only the <= 2051 selected rows per token from pinned host RAM into kv_stage_[0].
-void Qwen4::attn_stream_qsa(Block& B, int, int64_t pos, int n, const float* q, float* out) {
+void Qwen4::attn_stream_qsa(Block& B, int, int64_t pos, int n, const float* q, float* out,
+                            const float* idx_q, const float* idx_pool) {
     const int ring = kv_ring();
     const bool q8 = codes_read();
     const int top_blocks = qsa_top_blocks(B.idx_block);
@@ -1548,10 +1557,12 @@ void Qwen4::attn_stream_qsa(Block& B, int, int64_t pos, int n, const float* q, f
     const size_t crow = kv_stride;
     const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
     const size_t f16_row = kv_stride * sizeof(uint16_t);
+    const float* iq_base = idx_q ? idx_q : idx_q_;
+    const float* pool_base = idx_pool ? idx_pool : B.idx_pool;
 
     for (int off = 0; off < n; off += q_chunk) {
         const int m = std::min(q_chunk, n - off);
-        q4_qsa_score(idx_q_ + (size_t) off * (size_t) idx_heads_ * (size_t) idx_dim_, B.idx_pool,
+        q4_qsa_score(iq_base + (size_t) off * (size_t) idx_heads_ * (size_t) idx_dim_, pool_base,
                      score_, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, nullptr);
         q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                     top_blocks, B.idx_block, pos + off, m, st_, nullptr);
@@ -1787,7 +1798,8 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
         if (ring > 0) {
             store_ring(B, r.pos, m, k_ + (size_t) i * kv, v_ + (size_t) i * kv);
             if (B.idx_block > 0 && r.pos + m > qsa_dense_limit(B.idx_block))
-                attn_stream_qsa(B, il, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq);
+                attn_stream_qsa(B, il, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq,
+                                idx_q_ + (size_t) i * iq, (const float*) seq_buf(r.seq, B.idx_pool));
             else
                 attn_stream_dense(B, il, r.pos, m, q_ + (size_t) i * hq, att_ + (size_t) i * hq);
             continue;

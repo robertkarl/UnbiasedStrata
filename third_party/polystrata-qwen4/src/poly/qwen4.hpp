@@ -179,7 +179,8 @@ private:
     void store_ring(Block& B, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, int il, int64_t pos, int n);
     void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
-    void attn_stream_qsa(Block& B, int il, int64_t pos, int n, const float* q, float* out);
+    void attn_stream_qsa(Block& B, int il, int64_t pos, int n, const float* q, float* out,
+                         const float* idx_q = nullptr, const float* idx_pool = nullptr);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const Block& B, int buf, int64_t row0, int m, bool wait_store = false);
