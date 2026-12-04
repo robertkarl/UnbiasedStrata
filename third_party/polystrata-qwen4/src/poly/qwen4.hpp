@@ -7,6 +7,7 @@
 // begin_step() before blk.0).  Optional 1-layer 4-stream MTP draft block (blk.40) reading raw trunk residual.
 #pragma once
 
+#include "basinkv.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
@@ -45,6 +46,12 @@ protected:
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
+    void on_keep_truncate(int64_t new_pos, int kept, int win) override;
+    void on_after_keep(int64_t new_pos) override;
+    bool can_record(int n) const override;
+    void on_before_capture() override;
+    void on_end_capture() override;
+    void on_graph_launch() override;
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
@@ -155,6 +162,7 @@ private:
         block_q4_0* h_k_q4 = nullptr;
         block_q4_0* h_v_q4 = nullptr;
         int next_attn = -1;
+        int basin_layer = -1;
     };
 
     struct KvStage {
@@ -168,6 +176,7 @@ private:
         block_q4_0* v_q4 = nullptr;
     };
 
+    bool basinkv_on() const { return opt_.basinkv; }
     int kv_ring() const { return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0; }
     int kv_stage_rows() const {
         const int r = kv_ring();
@@ -199,6 +208,8 @@ private:
     void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
     void attn_stream_qsa(Block& B, int il, int64_t pos, int n, const float* q, float* out,
                          const float* idx_q = nullptr, const float* idx_pool = nullptr);
+    void attn_basinkv(Block& B, int il, int64_t pos, int n);
+    void attn_basinkv_exact(Block& B, int64_t pos, int n, const float* q, float* out);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const Block& B, int buf, int64_t row0, int m, bool wait_store = false);
@@ -303,6 +314,13 @@ private:
     void* h_qsa_v_ = nullptr;
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
+
+    // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
+    std::unique_ptr<BasinKvPool> basinkv_;
+    uint16_t* basin_stage_k_ = nullptr;
+    uint16_t* basin_stage_v_ = nullptr;
+    int basin_stage_rows_ = 0;
+    bool in_keep_replay_ = false;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;
