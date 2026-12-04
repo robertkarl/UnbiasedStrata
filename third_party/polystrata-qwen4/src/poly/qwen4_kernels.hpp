@@ -144,6 +144,45 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
 /// Returns true if launched, false to fall back to separate lin + q4_gr_gate_mean_quant.
 bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
                               float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
+#else
+// ---- 6. CUDA/HIP Fused MoE & GR Acceleration Kernels ----
+
+/// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
+/// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
+void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
+
+/// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
+/// Supports Q8_0 (type=8), Q6_K (type=14, hc_dim % 256 == 0), and BF16 (type=30, hc_dim % 8 == 0).
+/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
+/// When lo_xq != nullptr, q8_cnt must point to >= (hc_lr / 32) zero-initialized uint32 counters (self-resetting).
+bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
+                           float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
+                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
+
+/// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
+/// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
+/// Uses 4 columns per block (n_embd / 4 blocks) to saturate high-SM GPUs (RTX 4090/5090).
+/// Supports Q6_K (type=14, hc_lr % 256 == 0), Q8_0 (type=8, hc_lr % 32 == 0), and BF16 (type=30, hc_lr % 8 == 0).
+/// When mixed_xq != nullptr, q8_cnt must point to >= (n_embd / 32) zero-initialized uint32 counters (self-resetting).
+/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
+bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
+                              const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
+                              int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
+///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
+///   2) r[t, c, i] = fmaf(fo_i, 2 * sigmoid(inject[t, c] / hc), r[t, c, i])  for c = 0..hc-1
+///   3) if tap_out != nullptr: tap_out[t * tap_stride + i] = mean_c r[t, c, i]
+/// Bit-for-bit identical to mul_sigmoid + expert_weights + moe_sum + q4_gr_write (+ tap_hc_mean).
+void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const float* d,
+                             const float* w, const float* down_scale, const int32_t* ids,
+                             const float* inject, float* tap_out, int64_t tap_stride,
+                             int n_embd, int n_used, int hc, int rows, void* stream);
+
+/// Fused attention output gate (att * sigmoid(qg + head_dim)) + Q8_1 quantization directly into q8 for B.wo.
+/// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
+/// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
+void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
 #endif
 
 }  // namespace strata::poly

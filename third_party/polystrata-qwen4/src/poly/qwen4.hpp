@@ -12,8 +12,10 @@
 #include "gdn_mma_control.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace strata::poly {
@@ -49,7 +51,11 @@ protected:
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
     size_t recurrent_floats() const override;
-    bool snaps_spread() const override { return true; }
+    bool snaps_spread() const override { return !full_snaps_; }
+    bool whole_pdl() const override { return true; }
+    bool router_bf16() const override { return true; }
+    bool plain_router() const override { return ahead_slots_ > 0; }
+    void router_scores(const Layer& L, int n) override;
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
@@ -70,6 +76,14 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    bool moe_sum_later(int n) const override {
+#if defined(STRATA_GPU_METAL)
+        (void) n;
+        return false;
+#else
+        return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
+#endif
+    }
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
@@ -168,14 +182,18 @@ private:
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n);
+    void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
     void attn_rows(Block& B, int il, int n);
-    void attn_store(Block& B, int64_t pos, int n);
+    void attn_store(Block& B, int64_t pos, int n, bool kv_proj_done = false);
     void idx_store_pool(Block& B, int64_t pos, int n);
+    bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
+    void start_ple_warmer();
+    void stop_ple_warmer();
     void store_ring(Block& B, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, int il, int64_t pos, int n);
     void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
@@ -191,6 +209,7 @@ private:
     void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
+    bool fuse_sh_gate(const Layer& L, int il, int n) const;
 
     std::vector<Block> blocks_;
     std::vector<bool> rec_layers_;
@@ -237,6 +256,9 @@ private:
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
+    std::atomic<bool> ple_warm_stop_{false};
+    std::thread ple_warmer_;
+    int prev_b6_rows_ = -1;
 
     // Image rotary axes
     int32_t* axes_ = nullptr;
@@ -249,6 +271,8 @@ private:
     // Device scratch
     float *gr_xn_ = nullptr, *gr_lo_inj_ = nullptr, *gr_lo_ = nullptr, *gr_gate_ = nullptr;
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr;
+    unsigned* gr_q8_cnt_ = nullptr;
+    void* gr_lo_q8_ = nullptr;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
@@ -292,6 +316,7 @@ private:
     int df2_row_off_ = 0;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+    bool full_snaps_ = false;
 };
 
 }  // namespace strata::poly
