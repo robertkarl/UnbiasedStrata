@@ -393,6 +393,7 @@ void Qwen4::load_block_drafter() {
     if (!d->bind_head(output_.p, output_.type, head_rows, {}, err, output_.scale))
         throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
 
+    opt_.window = std::min(opt_.window, d->block_size());
     const int max_d = std::max(1, std::min(d->block_size() - 1, opt_.window - 1));
     d->set_max_drafts(max_d);
     if (!d->prepare(d->landing(), err))

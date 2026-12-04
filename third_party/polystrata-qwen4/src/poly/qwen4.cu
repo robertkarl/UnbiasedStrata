@@ -51,7 +51,9 @@ __device__ __forceinline__ float block_sum_128(float v, float* part) {
     v = warp_sum(v);
     if (lane == 0) part[warp] = v;
     __syncthreads();
-    return part[0] + part[1] + part[2] + part[3];
+    const float tot = part[0] + part[1] + part[2] + part[3];
+    __syncthreads();
+    return tot;
 }
 
 __device__ __forceinline__ float block_sum_256(float v, float* part) {
@@ -67,7 +69,9 @@ __device__ __forceinline__ float block_sum_256(float v, float* part) {
         if (lane == 0) part[0] = s;
     }
     __syncthreads();
-    return part[0];
+    const float tot = part[0];
+    __syncthreads();
+    return tot;
 }
 
 struct QB {   // q8_1 block matching native_quantize_q8_1 (36 bytes)
