@@ -1026,6 +1026,7 @@ void Qwen4::gdn(Block& B, int n) {
     }
 
     if (rows_of_) {
+#if !defined(STRATA_GPU_METAL)
         SeqStates conv, delta;
         for (int i = 0, m; i < n && conv.n < SeqStates::kMax; i += m) {
             const int s = rows_of_[i].seq;
@@ -1047,6 +1048,7 @@ void Qwen4::gdn(Block& B, int n) {
             lin(B.wo, gated_, ao_, n);
             return;
         }
+#endif
         for (int i = 0, m; i < n; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
@@ -1718,9 +1720,19 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                 break;
             }
         }
-        if (any_sparse)
+        if (any_sparse) {
+#if !defined(STRATA_GPU_METAL)
             head_norm_rope_rows(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_,
                                 theta_scale_, n, rms_eps_, st_, sections_, at + 1);
+#else
+            for (int i = 0, m; i < n; i += m) {
+                m = i + 1 < n && rows_of_[i + 1].seq == rows_of_[i].seq ? 2 : 1;
+                head_norm_rope(idx_qraw_ + (size_t) i * iq, idx_dim_, fp(B.idx_q_norm), idx_q_ + (size_t) i * iq,
+                               idx_dim_, idx_heads_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr,
+                               sections_, at + 2 * i + 1);
+            }
+#endif
+        }
     }
 
     for (int i = 0, m; i < n; i += m) {
