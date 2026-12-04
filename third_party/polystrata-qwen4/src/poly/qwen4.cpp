@@ -326,6 +326,15 @@ void Qwen4::load_geometry() {
         }
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
+    // copies, as Inkling 2's (kernel_tables_): the same tables reach the same buffers.  STRATA_QWEN4_KERNEL_TABLES=0
+    // turns it off.
+    {
+        const char* v = std::getenv("STRATA_QWEN4_KERNEL_TABLES");
+        kernel_tables_ = !(v && v[0] == '0');
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // Enable B6=2 (bitwise-exact 2-row-per-block multi-column MMVQ for Q4_K/Q5_K/Q6_K/IQ4_XS) on CUDA unless the user
     // explicitly set STRATA_B6_MMVQ_ROWS; measured +4-5% on Qwen4 DFlash2 with 0 extra VRAM.
     const char* b6_env = std::getenv("STRATA_B6_MMVQ_ROWS");
