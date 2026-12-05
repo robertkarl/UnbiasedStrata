@@ -47,3 +47,21 @@ For the first end-to-end decoder comparison, the prompt `The capital of France i
     --force 11751,13,561 --dump-full-logits metal.full
 python3 bench/correctness/score.py floor metal.full cpu.full
 ```
+
+## CUDA regression against upstream main
+
+An RTX 3090 Ti (24 GiB, CUDA 12.4, SM 86) ran upstream main `c0d3cd3b7` and the Qwen4 changes in `47613bafe` against the same checkpoints. The QFN input was the existing correctness suite's `short/p00` prompt and the first 40 token IDs of its llama.cpp `p00.answer.flash-next.ids` continuation. Each engine processed the 29-token prompt with `--prefill 32` and teacher-forced the continuation with `--spec-follow`. Both builds used the same expert profile, 5,000-slot cache budget, `--pcie-frac 1`, disabled adaptation and mmap PLE reads.
+
+| Checkpoint and decode mode | Compared output | Result |
+|---|---|---|
+| QFN GSQ-RCO IQ3_XXS, no MTP | All 248,320 float32 logits at 40 output positions, 40 window hashes | Bit-identical |
+| Same QFN, MTP with a four-token window | All 248,320 float32 logits at 40 output positions, 22 window hashes | Bit-identical, with 21 of 63 drafts accepted in each build |
+| Qwen3.6-35B-A3B UD-IQ3_XXS MTP, `strata-poly` | 32 greedy output IDs and the 20 highest-probability entries printed at each step | Byte-identical |
+
+The ordinary QFN executables wrote the full first-step logits and each verify window's residual hash and argmaxes. A test-only build of each revision also copied every emitted position's full logits from the verifier. Its first-step logits and window hashes matched its ordinary executable. The full-logit SHA-256 was `86ba6347f2f8359cd8765dfba254dfbc1e07ba7877b9be6138681a16189c225c` without MTP and `3e78edbeb6b93fe7ee93235fd6545d846f6d27220ae385a5aa0d820c854289f9` with MTP.
+
+The QFN reader also ran directly from shard 2 using the legacy hash constants. Its mmap and direct gathers each matched upstream main on 9 × 2,560 float32 values. Whole-engine canonical-pack startup requires AVX512-VNNI and AVX512-VBMI, which the test host's Ryzen 7 1700 lacks.
+
+The unmodified HIP engine compiled and linked for `gfx1100` with ROCm 7.2.4. The changed SYCL engine source compiled with oneAPI 2026.1.1. Its full build needed the same `-mbmi2 -mavx512vpopcntdq` flags on `iq_avx512.cpp` that the top-level build already supplies. No AMD or Intel GPU was available for inference.
+
+On an Apple M3 Ultra, the unmodified full Metal build stopped in shared code inherited from main. A local diagnostic build with updated Metal compatibility declarations and kernel stubs completed a real QFN prefill and four decode steps using SSD streaming. The prompt IDs `760,6511,314,9338,369` produced `11751,11,864,369`. The diagnostic compatibility changes and the SYCL build flags are outside the Qwen4 feature branch.
