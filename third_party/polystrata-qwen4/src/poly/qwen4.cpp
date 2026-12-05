@@ -91,6 +91,7 @@ void Qwen4::check_draft_block() {
 }
 
 void Qwen4::load_geometry() {
+    check_tu_abi("qwen4");
     gdn_mma_.capture_request();
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
