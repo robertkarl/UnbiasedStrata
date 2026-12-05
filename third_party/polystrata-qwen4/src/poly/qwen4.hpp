@@ -52,6 +52,7 @@ protected:
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
+    void on_loaded() override;
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }

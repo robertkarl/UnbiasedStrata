@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -927,6 +928,74 @@ void test_mul_sigmoid_q8_1(std::mt19937& rng, cudaStream_t st) {
 }
 #endif
 
+void test_route_rows_nan_safety(cudaStream_t st) {
+    // Regression test for #444: route_rows must NEVER emit out-of-bounds expert IDs (at == n_expert)
+    // when router logits contain NaN or +/-INFINITY, and must remain exact on finite logits.
+    constexpr int n_expert = 256;
+    constexpr int n_used = 8;
+    constexpr int rows = 5;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    std::vector<float> h_logits((size_t) rows * n_expert, 0.0f);
+    // Row 0: all NaN
+    for (int e = 0; e < n_expert; ++e) h_logits[0 * n_expert + e] = qnan;
+    // Row 1: all -INFINITY
+    for (int e = 0; e < n_expert; ++e) h_logits[1 * n_expert + e] = ninf;
+    // Row 2: 3 finite entries, rest NaN
+    for (int e = 0; e < n_expert; ++e) h_logits[2 * n_expert + e] = qnan;
+    h_logits[2 * n_expert + 7] = 2.0f;
+    h_logits[2 * n_expert + 42] = 5.0f;
+    h_logits[2 * n_expert + 200] = 3.0f;
+    // Row 3: +INFINITY + finite
+    for (int e = 0; e < n_expert; ++e) h_logits[3 * n_expert + e] = float(e) * 0.01f;
+    h_logits[3 * n_expert + 13] = pinf;
+    // Row 4: all finite (strictly increasing -> top-8 must be 255..248)
+    for (int e = 0; e < n_expert; ++e) h_logits[4 * n_expert + e] = float(e) * 0.05f;
+
+    float *d_logits = nullptr, *d_w = nullptr;
+    int32_t* d_ids = nullptr;
+    ck(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)), "route d_logits");
+    ck(cudaMalloc(&d_ids, (size_t) rows * n_used * sizeof(int32_t)), "route d_ids");
+    ck(cudaMalloc(&d_w, (size_t) rows * n_used * sizeof(float)), "route d_w");
+    ck(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice), "route h2d");
+
+    for (int gate : {0, 1, 2, 3}) {
+        route_rows(d_logits, n_expert, n_used, rows, gate, 1.0f, nullptr, nullptr, true, 0.0f, d_ids, d_w, st);
+        ck(cudaStreamSynchronize(st), "route sync");
+        std::vector<int32_t> h_ids((size_t) rows * n_used);
+        std::vector<float> h_w((size_t) rows * n_used);
+        ck(cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "route ids d2h");
+        ck(cudaMemcpy(h_w.data(), d_w, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost), "route w d2h");
+        for (int r = 0; r < rows; ++r) {
+            std::vector<uint8_t> seen(n_expert, 0);
+            for (int k = 0; k < n_used; ++k) {
+                const int32_t id = h_ids[(size_t) r * n_used + k];
+                const float wt = h_w[(size_t) r * n_used + k];
+                if (id < 0 || id >= n_expert || seen[(size_t) id] || !std::isfinite(wt)) {
+                    std::fprintf(stderr, "FAIL route_rows_nan_safety (gate=%d row=%d k=%d): id=%d w=%.6g\n",
+                                 gate, r, k, id, wt);
+                    std::exit(1);
+                }
+                seen[(size_t) id] = 1;
+            }
+        }
+        // Row 4 finite check: top-8 experts must be 255, 254, ..., 248 in order
+        for (int k = 0; k < n_used; ++k) {
+            if (h_ids[(size_t) 4 * n_used + k] != n_expert - 1 - k) {
+                std::fprintf(stderr, "FAIL route_rows_nan_safety finite order (gate=%d k=%d): got %d want %d\n",
+                             gate, k, h_ids[(size_t) 4 * n_used + k], n_expert - 1 - k);
+                std::exit(1);
+            }
+        }
+    }
+    cudaFree(d_w);
+    cudaFree(d_ids);
+    cudaFree(d_logits);
+    std::printf("PASS route_rows_nan_safety (gates=0/1/2/3, NaN/-inf/+inf/finite)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -945,6 +1014,7 @@ int main() {
     test_moe_combine_gr_write(rng, st);
     test_mul_sigmoid_q8_1(rng, st);
 #endif
+    test_route_rows_nan_safety(st);
     ck(cudaStreamDestroy(st), "destroy");
     std::printf("ALL poly_qwen4_test checks PASSED\n");
     return 0;
