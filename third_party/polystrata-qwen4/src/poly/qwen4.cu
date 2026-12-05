@@ -1997,6 +1997,12 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
     launched("q4_qsa_topk");
 }
 
+namespace {
+bool g_qsa_g8 = true;   // q4_qsa_attend_g8(): tests compare the two batch instances
+}  // namespace
+
+void q4_qsa_attend_g8(bool on) { g_qsa_g8 = on; }
+
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
@@ -2039,7 +2045,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
     } else {
         const dim3 blocks(n_kv, rows);
-        if (G == 8) {
+        if (G == 8 && g_qsa_g8) {
             if (is_q8)
                 q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,

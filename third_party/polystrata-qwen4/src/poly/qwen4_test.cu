@@ -418,6 +418,82 @@ void test_qsa_kernels(std::mt19937& rng) {
     std::printf("PASS qsa_kernels (cross-batch pool>16, score, radix top-k, split+batch sparse GQA)\n");
 }
 
+// The eight-heads-a-KV-head batch instance (q4_qsa_attend_batch_kernel<.., 8, true>) against the general one it stands
+// in for (q4_qsa_attend_g8(false)), bit for bit: FP16 and Q8_0 caches, head dims 128 and 256, 40 rows (the batch path),
+// selections of 1, 63, 64, 65, 2,051 cells and random counts, cells repeated and out of order.
+void test_qsa_g8_bits(std::mt19937& rng) {
+    const int n_head = 16, n_kv = 2, rows = 40, n_cells = 3000, sel_cap = 2051;
+    int checked = 0, differ = 0;
+    for (const int dim : {128, 256}) {
+        for (const bool q8 : {false, true}) {
+            const size_t row_vals = (size_t) n_kv * dim;
+            auto q = rand_vec((size_t) rows * n_head * dim, rng, 0.5f);
+            std::vector<uint16_t> kf16(n_cells * row_vals), vf16(n_cells * row_vals);
+            for (size_t i = 0; i < kf16.size(); ++i) {
+                const __half k = __float2half(std::normal_distribution<float>(0.f, 0.5f)(rng));
+                const __half v = __float2half(std::normal_distribution<float>(0.f, 0.5f)(rng));
+                std::memcpy(&kf16[i], &k, 2); std::memcpy(&vf16[i], &v, 2);
+            }
+            std::vector<int8_t> kc(n_cells * row_vals), vc(n_cells * row_vals);
+            std::vector<uint16_t> ks(n_cells * row_vals / 32), vs(n_cells * row_vals / 32);
+            for (auto& c : kc) c = (int8_t) ((int) (rng() % 255) - 127);
+            for (auto& c : vc) c = (int8_t) ((int) (rng() % 255) - 127);
+            for (auto* sc : {&ks, &vs})
+                for (auto& x : *sc) { const __half h = __float2half(0.002f + 0.01f * (float) (rng() % 1000) / 1000.f); std::memcpy(&x, &h, 2); }
+            std::vector<int32_t> sel((size_t) rows * sel_cap), cnt(rows);
+            const int fixed[] = {1, 63, 64, 65, sel_cap};
+            for (int r = 0; r < rows; ++r) {
+                cnt[r] = r < 5 ? fixed[r] : 1 + (int) (rng() % sel_cap);
+                for (int j = 0; j < sel_cap; ++j) sel[(size_t) r * sel_cap + j] = (int) (rng() % n_cells);
+            }
+            float *d_q, *d_out;
+            uint16_t *d_kf, *d_vf, *d_ks, *d_vs;
+            int8_t *d_kc, *d_vc;
+            int32_t *d_sel, *d_cnt;
+            ck(cudaMalloc(&d_q, q.size() * 4), "m");
+            ck(cudaMalloc(&d_out, q.size() * 4), "m");
+            ck(cudaMalloc(&d_kf, kf16.size() * 2), "m");
+            ck(cudaMalloc(&d_vf, vf16.size() * 2), "m");
+            ck(cudaMalloc(&d_kc, kc.size()), "m");
+            ck(cudaMalloc(&d_vc, vc.size()), "m");
+            ck(cudaMalloc(&d_ks, ks.size() * 2), "m");
+            ck(cudaMalloc(&d_vs, vs.size() * 2), "m");
+            ck(cudaMalloc(&d_sel, sel.size() * 4), "m");
+            ck(cudaMalloc(&d_cnt, cnt.size() * 4), "m");
+            ck(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_kf, kf16.data(), kf16.size() * 2, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_vf, vf16.data(), vf16.size() * 2, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_kc, kc.data(), kc.size(), cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_vc, vc.data(), vc.size(), cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_ks, ks.data(), ks.size() * 2, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_vs, vs.data(), vs.size() * 2, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_sel, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_cnt, cnt.data(), cnt.size() * 4, cudaMemcpyHostToDevice), "c");
+            Kvq8 kq, vq;
+            if (q8) { kq.codes = d_kc; kq.scales = d_ks; vq.codes = d_vc; vq.scales = d_vs; }
+            const float scale = 1.0f / std::sqrt((float) dim);
+            std::vector<float> out8(q.size()), outg(q.size());
+            for (const bool g8 : {true, false}) {
+                q4_qsa_attend_g8(g8);
+                ck(cudaMemset(d_out, 0xff, q.size() * 4), "z");
+                q4_qsa_attend(d_q, q8 ? nullptr : d_kf, q8 ? nullptr : d_vf, kq, vq, d_sel, sel_cap, d_cnt, d_out,
+                              nullptr, 0, dim, n_head, n_kv, rows, scale, 0, nullptr);
+                ck(cudaDeviceSynchronize(), "qsa_g8");
+                ck(cudaMemcpy((g8 ? out8 : outg).data(), d_out, q.size() * 4, cudaMemcpyDeviceToHost), "c");
+            }
+            q4_qsa_attend_g8(true);
+            for (size_t i = 0; i < q.size(); ++i, ++checked) differ += std::memcmp(&out8[i], &outg[i], 4) != 0;
+            cudaFree(d_q); cudaFree(d_out); cudaFree(d_kf); cudaFree(d_vf); cudaFree(d_kc); cudaFree(d_vc);
+            cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_sel); cudaFree(d_cnt);
+        }
+    }
+    if (differ != 0) {
+        std::fprintf(stderr, "FAIL qsa_g8_bits: %d of %d outputs differ from the general kernel\n", differ, checked);
+        std::exit(1);
+    }
+    std::printf("PASS qsa_g8_bits (eight heads a KV head: %d outputs, the general kernel's bits)\n", checked);
+}
+
 void test_gdn_sigmoid(std::mt19937& rng) {
     // Verify gdn_step_sigmoid uses sigmoid(z) rather than silu(z) by comparing against gdn_step * 1/z!
     const int dim = 128, n_head = 4, k_heads = 2, rows = 3;
@@ -1578,6 +1654,7 @@ int main() {
     test_gr_kernels(rng, st);
     test_ple_kernels(rng);
     test_qsa_kernels(rng);
+    test_qsa_g8_bits(rng);
     test_gdn_sigmoid(rng);
     test_gdn_decode_fused(rng, st);
 #if !defined(STRATA_GPU_METAL)
