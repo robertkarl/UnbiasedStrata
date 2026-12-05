@@ -11,6 +11,7 @@
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "qwen4_loop.hpp"
 
 #include <array>
 #include <atomic>
@@ -80,6 +81,14 @@ protected:
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
+    int next_layer(int il) override;
+    int current_pass() const override { return pass_; }
+    bool reads_by_layer() const override { return !loop_on(); }
+    bool tail_by_rows() const override { return loop_on(); }
+    int carry_rows() const override;
+    void carry_at(float* at) override;
+    float* carried(int i) override;
+    void save_run(int il, int64_t pos, uint8_t* dst) override;
     void prefetch_layer(int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
@@ -96,6 +105,7 @@ protected:
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;
+    int tail_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
     int64_t turn(int64_t row) const override;
@@ -120,28 +130,39 @@ private:
         bool gdn = false;
         bool has_ple = false;
         int idx_block = 0;         ///< compress ratio (4) for QSA layers, 0 for dense/GDN
-        size_t extra_off = 0;      ///< byte offset in extra_bytes() for incomplete raw indexer tail
 
         GrWeights hc_attn, hc_ffn;
         Dev wo;
         Dev sh_gate_inp;
 
-        // Gated Delta Net
+        // Gated Delta Net weights (shared across all loop passes)
         Dev wqkv_gate;             ///< merged [n_embd, conv_dim + d_inner] when present
         Dev wqkv, wz;              ///< split fallback
         Dev beta_alpha;            ///< merged [n_embd, 2 * v_heads] (beta FIRST, alpha SECOND)
         Dev alpha, beta;           ///< split fallback
         Dev conv, dt, a, o_norm;
-        float* past = nullptr;     ///< 3 * conv_dim in state_
-        float* s = nullptr;        ///< v_heads * s_dim * s_dim in state_
 
-        // PLE (blk.1)
+        // PLE (Prelude only, never looped)
         Dev ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d;
         float* ple_hist = nullptr; ///< ple_hist_len * hc_dim in state_
 
-        // QSA / full attention
+        // QSA / full attention weights (shared across all loop passes)
         Dev wq, wk, wv, q_norm, k_norm;
         Dev idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
+    };
+
+    /// Mutable recurrent / KV / QSA / BasinKV state for one `(layer, pass)` application.
+    /// When looping is off (`!loop_on()`), `slots_[il]` corresponds 1:1 with `blocks_[il]`.
+    struct CacheSlot {
+        int il = 0;
+        int pass = 0;
+        size_t extra_off = 0;      ///< byte offset in extra_bytes() for incomplete raw indexer tail
+
+        // GDN state
+        float* past = nullptr;     ///< 3 * conv_dim in state_
+        float* s = nullptr;        ///< v_heads * s_dim * s_dim in state_
+
+        // QSA / full attention state
         float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
         float* idx_pool = nullptr;       ///< kv_alloc: idx_dim floats per idx_block rows
         uint16_t* keys = nullptr;
@@ -162,8 +183,28 @@ private:
         uint16_t*   h_v_scales = nullptr;
         block_q4_0* h_k_q4 = nullptr;
         block_q4_0* h_v_q4 = nullptr;
-        int next_attn = -1;
+        int next_attn_slot = -1;
         int basin_layer = -1;
+    };
+
+    /// Opt-in Looped Qwen4 sidecar weights resident in VRAM (~22.8 MB for Qwen4-35B-A3B).
+    struct LoopDev {
+        Dev entry_norm_s, entry_norm_a;   ///< F32 [hc_dim] (+1 folded)
+        Dev entry_a, entry_b;             ///< BF16 [entry_rank, 2*hc_dim], [hc_dim, entry_rank]
+        struct MixerDev {
+            int layer_id = -1;
+            Dev norm;                     ///< F32 [hc_dim] (+1 folded)
+            Dev mix_a, mix_b;             ///< BF16 [mixer_rank, hc_dim], [hc_dim, mixer_rank]
+        };
+        std::vector<MixerDev> mixers;
+        struct PassDev {
+            Dev gs_tanh, gm_eff;          ///< F32 [hc_dim]
+            struct MixerGateDev {
+                Dev gamma_eff, one_plus_dkappa_eff;  ///< F32 [hc_dim]
+            };
+            std::vector<MixerGateDev> mixer_gates;
+        };
+        std::vector<PassDev> passes;      ///< index p - 1 for extra pass p = 1..loop_n_pass_-1
     };
 
     struct KvStage {
@@ -187,6 +228,23 @@ private:
     int qsa_top_blocks(int idx_block) const { return idx_block > 0 ? idx_top_k_ / idx_block : 0; }
     int qsa_dense_limit(int idx_block) const { return idx_block > 0 ? (qsa_top_blocks(idx_block) + 1) * idx_block - 1 : 0; }
 
+    bool loop_on() const { return loop_n_pass_ > 1; }
+    bool loop_needs_s_ref() const { return loop_on() && loop_cd_omega_ != 0.f && loop_cd_ref_first_; }
+    int pass_of(int il) const {
+        return (loop_on() && il >= loop_core_start_ && il < loop_core_end_) ? pass_ : 0;
+    }
+    int slot_of(int il, int pass) const {
+        if (pass <= 0) return il;
+        return (int) blocks_.size() + (pass - 1) * (loop_core_end_ - loop_core_start_) + (il - loop_core_start_);
+    }
+    CacheSlot& active_slot(int il) { return slots_[(size_t) slot_of(il, pass_of(il))]; }
+    const CacheSlot& active_slot(int il) const { return slots_[(size_t) slot_of(il, pass_of(il))]; }
+    int loop_carry_blocks() const;
+    void upload_loop_adapter();
+    void apply_loop_entry(int pass, int n);
+    void apply_loop_mixer(int pass, int mi, const float* m_src, int n);
+    void save_slots(int il, int pass, int64_t pos, uint8_t* dst);
+
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
@@ -196,24 +254,24 @@ private:
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
     void ple(Block& B, int n);
-    void gdn(Block& B, int n);
-    void attn(Block& B, int il, int64_t pos, int n);
-    void attn_rows(Block& B, int il, int n);
-    void attn_store(Block& B, int64_t pos, int n, bool kv_proj_done = false);
-    void idx_store_pool(Block& B, int64_t pos, int n);
+    void gdn(Block& B, CacheSlot& S, int n);
+    void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
+    void attn_rows(Block& B, CacheSlot& S, int il, int n);
+    void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false);
+    void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void start_ple_warmer();
     void stop_ple_warmer();
-    void store_ring(Block& B, int64_t pos, int n, const float* ks, const float* vs);
-    void attn_run_stream(Block& B, int il, int64_t pos, int n);
-    void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
-    void attn_stream_qsa(Block& B, int il, int64_t pos, int n, const float* q, float* out,
+    void store_ring(CacheSlot& S, int64_t pos, int n, const float* ks, const float* vs);
+    void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
+    void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
+    void attn_stream_qsa(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out,
                          const float* idx_q = nullptr, const float* idx_pool = nullptr);
-    void attn_basinkv(Block& B, int il, int64_t pos, int n);
-    void attn_basinkv_exact(Block& B, int64_t pos, int n, const float* q, float* out);
+    void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
+    void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
-    void start_kv_stage_dma(const Block& B, int buf, int64_t row0, int m, bool wait_store = false);
+    void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
     void sync_hot_ring(int64_t pos);
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
@@ -224,6 +282,7 @@ private:
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
 
     std::vector<Block> blocks_;
+    std::vector<CacheSlot> slots_;
     std::vector<bool> rec_layers_;
     std::vector<int> compress_ratios_;
     GrWeights out_hc_;
@@ -242,6 +301,7 @@ private:
     // GDN geometry
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0, n_qsa_ = 0;
+    int n_gdn_slots_ = 0, n_attn_slots_ = 0, n_qsa_slots_ = 0;
     size_t kv_rs_ = 0;
     size_t extra_bytes_ = 0;
     size_t ple_extra_off_ = 0;
@@ -336,6 +396,29 @@ private:
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
     bool full_snaps_ = false;
+
+    // Opt-in Looped Qwen4 state (--loop-adapter)
+    std::unique_ptr<Qwen4LoopHostWeights> loop_host_;
+    LoopDev loop_dev_;
+    int loop_core_start_ = 0;
+    int loop_core_end_ = 0;
+    int loop_n_pass_ = 1;
+    int loop_entry_rank_ = 0;
+    int loop_mixer_rank_ = 0;
+    bool loop_mixer_core_exit_ = true;
+    bool loop_s_hat_mul_ref_rms_ = false;
+    bool loop_delta_rms_match_ = false;
+    float loop_cd_omega_ = 0.f;
+    bool loop_cd_ref_first_ = true;
+    bool loop_cd_per_stream_ = true;
+    int pass_ = 0;
+    std::vector<int> loop_mixer_slot_;        ///< per layer: index into loop_dev_.mixers, or -1
+    float *loop_anchor_ = nullptr, *loop_anchor_home_ = nullptr;
+    float *loop_s_prev_ = nullptr, *loop_s_prev_home_ = nullptr;
+    float *loop_s_ref_ = nullptr, *loop_s_ref_home_ = nullptr;
+    std::vector<float*> loop_taps_, loop_taps_home_;
+    std::vector<float*> loop_next_taps_, loop_next_taps_home_;
+    float *loop_cat_ = nullptr, *loop_lo_ = nullptr, *loop_delta_ = nullptr, *loop_stats_ = nullptr;
 };
 
 }  // namespace strata::poly

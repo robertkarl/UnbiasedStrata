@@ -1,5 +1,6 @@
 // src/poly/qwen4_test.cu - unit tests for Qwen4 kernels (qwen4.cu) and GDN sigmoid gate vs FP64 host references.
 #include "qwen4_kernels.hpp"
+#include "qwen4_loop.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -12,9 +13,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <random>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace strata::poly;
@@ -926,6 +931,572 @@ void test_mul_sigmoid_q8_1(std::mt19937& rng, cudaStream_t st) {
     }
     std::printf("PASS mul_sigmoid_q8_1 (bitwise Q8_1 exact, rows=1/3/8)\n");
 }
+
+void test_loop_kernels(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 256, hc = 4, hc_dim = hc * n_embd;
+    const float eps = 1e-6f;
+    for (int rows : {1, 5}) {
+        const auto anc = rand_vec((size_t) rows * hc_dim, rng, 2.0f);
+        const auto sprev = rand_vec((size_t) rows * hc_dim, rng, 2.0f);
+        const auto delta = rand_vec((size_t) rows * hc_dim, rng, 0.1f);
+        auto ws = rand_vec(hc_dim, rng, 0.2f);
+        auto wa = rand_vec(hc_dim, rng, 0.2f);
+        for (float& x : ws) x += 1.0f;
+        for (float& x : wa) x += 1.0f;
+        const auto gs = rand_vec(hc_dim, rng, 0.05f);
+        const auto gm = rand_vec(hc_dim, rng, 0.05f);
+        const auto opdk = [&] {
+            auto v = rand_vec(hc_dim, rng, 0.05f);
+            for (float& x : v) x += 1.0f;
+            return v;
+        }();
+        const auto gam = rand_vec(hc_dim, rng, 0.05f);
+
+        float *d_anc = nullptr, *d_sp = nullptr, *d_del = nullptr, *d_ws = nullptr, *d_wa = nullptr;
+        float *d_gs = nullptr, *d_gm = nullptr, *d_opdk = nullptr, *d_gam = nullptr;
+        float *d_cat = nullptr, *d_stats = nullptr, *d_out = nullptr, *d_x = nullptr;
+        ck(cudaMalloc(&d_anc, anc.size() * 4), "m");
+        ck(cudaMalloc(&d_sp, sprev.size() * 4), "m");
+        ck(cudaMalloc(&d_del, delta.size() * 4), "m");
+        ck(cudaMalloc(&d_ws, ws.size() * 4), "m");
+        ck(cudaMalloc(&d_wa, wa.size() * 4), "m");
+        ck(cudaMalloc(&d_gs, gs.size() * 4), "m");
+        ck(cudaMalloc(&d_gm, gm.size() * 4), "m");
+        ck(cudaMalloc(&d_opdk, opdk.size() * 4), "m");
+        ck(cudaMalloc(&d_gam, gam.size() * 4), "m");
+        ck(cudaMalloc(&d_cat, (size_t) rows * 2 * hc_dim * 4), "m");
+        ck(cudaMalloc(&d_stats, (size_t) rows * hc * 2 * 4), "m");
+        ck(cudaMalloc(&d_out, anc.size() * 4), "m");
+        ck(cudaMalloc(&d_x, anc.size() * 4), "m");
+
+        ck(cudaMemcpy(d_anc, anc.data(), anc.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_sp, sprev.data(), sprev.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_del, delta.data(), delta.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_ws, ws.data(), ws.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_wa, wa.data(), wa.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_gs, gs.data(), gs.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_gm, gm.data(), gm.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_opdk, opdk.data(), opdk.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_gam, gam.data(), gam.size() * 4, cudaMemcpyHostToDevice), "c");
+
+        for (bool mul_ref : {false, true}) {
+            for (bool drms : {false, true}) {
+                // FP64 reference for HCWorkspaceEntry prep + combine
+                std::vector<float> cat_ref((size_t) rows * 2 * hc_dim), out_ref(anc.size());
+                for (int t = 0; t < rows; ++t) {
+                    for (int c = 0; c < hc; ++c) {
+                        double ss_s = 0, ss_a = 0, ss_d = 0;
+                        for (int d = 0; d < n_embd; ++d) {
+                            const size_t i = (size_t) (t * hc + c) * n_embd + d;
+                            ss_s += (double) sprev[i] * sprev[i];
+                            ss_a += (double) anc[i] * anc[i];
+                            ss_d += (double) delta[i] * delta[i];
+                        }
+                        const double rms_s = std::sqrt(ss_s / n_embd + eps);
+                        const double rms_a = std::sqrt(ss_a / n_embd + eps);
+                        const double rms_d = std::sqrt(ss_d / n_embd + eps);
+                        double ss_ns = 0;
+                        for (int d = 0; d < n_embd; ++d) {
+                            const size_t i = (size_t) (t * hc + c) * n_embd + d;
+                            const size_t wi = (size_t) c * n_embd + d;
+                            const double ns = (double) sprev[i] / rms_s * ws[wi];
+                            const double na = (double) anc[i] / rms_a * wa[wi];
+                            cat_ref[(size_t) t * 2 * hc_dim + wi] = (float) ns;
+                            cat_ref[(size_t) t * 2 * hc_dim + hc_dim + wi] = (float) na;
+                            ss_ns += ns * ns;
+                        }
+                        const double rms_ns = std::sqrt(ss_ns / n_embd + eps);
+                        const double s_scale = mul_ref ? rms_a : (rms_a / rms_ns);
+                        const double d_scale = drms ? (rms_a / rms_d) : 1.0;
+                        for (int d = 0; d < n_embd; ++d) {
+                            const size_t i = (size_t) (t * hc + c) * n_embd + d;
+                            const size_t wi = (size_t) c * n_embd + d;
+                            const double ns = cat_ref[(size_t) t * 2 * hc_dim + wi];
+                            const double s_hat = ns * s_scale;
+                            out_ref[i] = (float) ((double) anc[i] + gs[wi] * (s_hat - anc[i]) + gm[wi] * (delta[i] * d_scale));
+                        }
+                    }
+                }
+                q4_loop_entry_prep(d_anc, d_sp, d_ws, d_wa, d_cat, d_stats, n_embd, hc, rows, eps, mul_ref, st);
+                q4_loop_entry_combine(d_anc, d_cat, d_del, d_stats, d_gs, d_gm, d_out, n_embd, hc, rows, eps, drms, st);
+                ck(cudaStreamSynchronize(st), "sync");
+                std::vector<float> cat_got(cat_ref.size()), out_got(out_ref.size());
+                ck(cudaMemcpy(cat_got.data(), d_cat, cat_got.size() * 4, cudaMemcpyDeviceToHost), "c");
+                ck(cudaMemcpy(out_got.data(), d_out, out_got.size() * 4, cudaMemcpyDeviceToHost), "c");
+                if (max_diff(cat_got, cat_ref) > 1e-5f || max_diff(out_got, out_ref) > 1e-5f) {
+                    std::fprintf(stderr, "FAIL q4_loop_entry (rows=%d mul_ref=%d drms=%d): cat=%.2e out=%.2e\n",
+                                 rows, (int) mul_ref, (int) drms, max_diff(cat_got, cat_ref), max_diff(out_got, out_ref));
+                    std::exit(1);
+                }
+            }
+        }
+
+        for (bool drms : {false, true}) {
+            std::vector<float> x_ref = anc;
+            for (int t = 0; t < rows; ++t) {
+                for (int c = 0; c < hc; ++c) {
+                    double ss_x = 0, ss_d = 0;
+                    for (int d = 0; d < n_embd; ++d) {
+                        const size_t i = (size_t) (t * hc + c) * n_embd + d;
+                        ss_x += (double) x_ref[i] * x_ref[i];
+                        ss_d += (double) delta[i] * delta[i];
+                    }
+                    const double d_scale = drms ? (std::sqrt(ss_x / n_embd + eps) / std::sqrt(ss_d / n_embd + eps)) : 1.0;
+                    for (int d = 0; d < n_embd; ++d) {
+                        const size_t i = (size_t) (t * hc + c) * n_embd + d;
+                        const size_t wi = (size_t) c * n_embd + d;
+                        x_ref[i] = (float) ((double) opdk[wi] * x_ref[i] + gam[wi] * (delta[i] * d_scale));
+                    }
+                }
+            }
+            ck(cudaMemcpy(d_x, anc.data(), anc.size() * 4, cudaMemcpyHostToDevice), "c");
+            q4_loop_mixer_combine(d_x, d_del, d_opdk, d_gam, n_embd, hc, rows, eps, drms, st);
+            ck(cudaStreamSynchronize(st), "sync");
+            std::vector<float> x_got(x_ref.size());
+            ck(cudaMemcpy(x_got.data(), d_x, x_got.size() * 4, cudaMemcpyDeviceToHost), "c");
+            if (max_diff(x_got, x_ref) > 1e-5f) {
+                std::fprintf(stderr, "FAIL q4_loop_mixer_combine (rows=%d drms=%d): diff=%.2e\n",
+                             rows, (int) drms, max_diff(x_got, x_ref));
+                std::exit(1);
+            }
+        }
+
+        for (bool per_stream : {true, false}) {
+            const float omega = 0.15f;
+            std::vector<float> cd_ref = anc;
+            const int groups = per_stream ? (rows * hc) : rows;
+            const int gw = per_stream ? n_embd : hc_dim;
+            for (int g = 0; g < groups; ++g) {
+                double ss0 = 0, sse = 0;
+                for (int i = 0; i < gw; ++i) {
+                    const size_t idx = (size_t) g * gw + i;
+                    const double m = cd_ref[idx];
+                    const double e = m + (double) omega * (m - (double) sprev[idx]);
+                    ss0 += m * m;
+                    sse += e * e;
+                }
+                const double sc = std::sqrt(ss0 / gw + eps) / std::sqrt(sse / gw + eps);
+                for (int i = 0; i < gw; ++i) {
+                    const size_t idx = (size_t) g * gw + i;
+                    const double m = cd_ref[idx];
+                    cd_ref[idx] = (float) ((m + (double) omega * (m - (double) sprev[idx])) * sc);
+                }
+            }
+            ck(cudaMemcpy(d_x, anc.data(), anc.size() * 4, cudaMemcpyHostToDevice), "c");
+            q4_loop_cd_hidden(d_x, d_sp, omega, n_embd, hc, rows, per_stream, eps, st);
+            ck(cudaStreamSynchronize(st), "sync");
+            std::vector<float> cd_got(cd_ref.size());
+            ck(cudaMemcpy(cd_got.data(), d_x, cd_got.size() * 4, cudaMemcpyDeviceToHost), "c");
+            if (max_diff(cd_got, cd_ref) > 1e-5f) {
+                std::fprintf(stderr, "FAIL q4_loop_cd_hidden (rows=%d per_stream=%d): diff=%.2e\n",
+                             rows, (int) per_stream, max_diff(cd_got, cd_ref));
+                std::exit(1);
+            }
+        }
+
+        cudaFree(d_anc); cudaFree(d_sp); cudaFree(d_del); cudaFree(d_ws); cudaFree(d_wa);
+        cudaFree(d_gs); cudaFree(d_gm); cudaFree(d_opdk); cudaFree(d_gam);
+        cudaFree(d_cat); cudaFree(d_stats); cudaFree(d_out); cudaFree(d_x);
+    }
+    std::printf("PASS loop_kernels (entry_prep, entry_combine, mixer_combine, loop_cd_hidden; v3+v4, rows=1/5)\n");
+}
+
+void test_loop_adapter_loader(std::mt19937& rng, cudaStream_t st) {
+    namespace fs = std::filesystem;
+    const int hc = 4, D = 64, S = hc * D, R = 16;
+    const auto tmp_root = fs::temp_directory_path() / "poly_qwen4_loop_test";
+    fs::create_directories(tmp_root / "mlx");
+    fs::create_directories(tmp_root / "sushi");
+    fs::create_directories(tmp_root / "lora_bad");
+
+    struct RawT {
+        std::string name;
+        std::string dtype;
+        std::vector<int64_t> shape;
+        std::vector<uint8_t> bytes;
+    };
+    auto to_f32_bytes = [](const std::vector<float>& v) {
+        std::vector<uint8_t> b(v.size() * 4);
+        std::memcpy(b.data(), v.data(), b.size());
+        return b;
+    };
+    auto to_bf16_bytes = [](const std::vector<float>& v) {
+        std::vector<uint8_t> b(v.size() * 2);
+        for (size_t i = 0; i < v.size(); ++i) {
+            uint16_t bf = qwen4_loop_detail::f32_to_bf16_rne(v[i]);
+            std::memcpy(b.data() + i * 2, &bf, 2);
+        }
+        return b;
+    };
+    auto write_st = [](const fs::path& p, const std::vector<RawT>& ts) {
+        std::ostringstream hdr;
+        hdr << "{";
+        uint64_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            if (i) hdr << ",";
+            const uint64_t end = off + ts[i].bytes.size();
+            hdr << "\"" << ts[i].name << "\":{\"dtype\":\"" << ts[i].dtype << "\",\"shape\":[";
+            for (size_t j = 0; j < ts[i].shape.size(); ++j) {
+                if (j) hdr << ",";
+                hdr << ts[i].shape[j];
+            }
+            hdr << "],\"data_offsets\":[" << off << "," << end << "]}";
+            off = end;
+        }
+        hdr << "}";
+        const std::string hs = hdr.str();
+        const uint64_t hl = hs.size();
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&hl), 8);
+        f.write(hs.data(), (std::streamsize) hl);
+        for (const auto& t : ts) f.write(reinterpret_cast<const char*>(t.bytes.data()), (std::streamsize) t.bytes.size());
+    };
+    auto write_json = [&](const fs::path& p, bool sushi_compat) {
+        std::ofstream f(p, std::ios::binary);
+        f << "{\n"
+          << "  \"format\": \"mlx_serve_looped_qwen4_exp_v1\",\n"
+          << "  \"num_passes\": 3,\n"
+          << "  \"core_start\": 12,\n"
+          << "  \"core_end\": 28,\n"
+          << "  \"hc_count\": " << hc << ",\n"
+          << "  \"hidden_size\": " << D << ",\n"
+          << "  \"mixer_layers\": [15, 27],\n"
+          << "  \"mixer_source\": \"core_exit\",\n"
+          << "  \"s_hat_mode\": \"rms_match\",\n"
+          << "  \"delta_rms_match\": true,\n"
+          << "  \"sushi_compat\": " << (sushi_compat ? "true" : "false") << ",\n"
+          << "  \"coda_lora_layers\": 0,\n"
+          << "  \"loop_cd_omega\": 0.0,\n"
+          << "  \"loop_cd_ref\": \"first\",\n"
+          << "  \"loop_cd_rms_mode\": \"per_stream\"\n"
+          << "}\n";
+    };
+
+    const auto ns_w = rand_vec(S, rng, 0.1f);
+    const auto na_w = rand_vec(S, rng, 0.1f);
+    const auto ea_t = rand_vec((size_t) 2 * S * R, rng, 0.05f);
+    const auto eb_t = rand_vec((size_t) R * S, rng, 0.05f);
+    const auto m15_n = rand_vec(S, rng, 0.1f), m27_n = rand_vec(S, rng, 0.1f);
+    const auto m15_a = rand_vec((size_t) S * R, rng, 0.05f), m15_b = rand_vec((size_t) R * S, rng, 0.05f);
+    const auto m27_a = rand_vec((size_t) S * R, rng, 0.05f), m27_b = rand_vec((size_t) R * S, rng, 0.05f);
+
+    std::vector<RawT> mlx_ts = {
+        {"workspace_entry.norm_s.weight", "F32", {hc, D}, to_f32_bytes(ns_w)},
+        {"workspace_entry.norm_a.weight", "F32", {hc, D}, to_f32_bytes(na_w)},
+        {"workspace_entry.entry_a_t", "BF16", {2 * S, R}, to_bf16_bytes(ea_t)},
+        {"workspace_entry.entry_b_t", "BF16", {R, S}, to_bf16_bytes(eb_t)},
+        {"mixer.15.norm.weight", "F32", {hc, D}, to_f32_bytes(m15_n)},
+        {"mixer.15.mix_a_t", "BF16", {S, R}, to_bf16_bytes(m15_a)},
+        {"mixer.15.mix_b_t", "BF16", {R, S}, to_bf16_bytes(m15_b)},
+        {"mixer.27.norm.weight", "F32", {hc, D}, to_f32_bytes(m27_n)},
+        {"mixer.27.mix_a_t", "BF16", {S, R}, to_bf16_bytes(m27_a)},
+        {"mixer.27.mix_b_t", "BF16", {R, S}, to_bf16_bytes(m27_b)},
+    };
+    std::vector<RawT> sushi_ts = mlx_ts;
+
+    for (int p : {1, 2}) {
+        const std::string pp = "pass." + std::to_string(p) + ".";
+        const auto gs = rand_vec(S, rng, 0.05f);
+        const auto gm_raw = rand_vec(S, rng, 0.05f);
+        std::vector<float> gm_tanh(S);
+        for (int i = 0; i < S; ++i) gm_tanh[i] = std::tanh(gm_raw[i]);
+        mlx_ts.push_back({pp + "workspace_entry.gs_tanh", "F32", {hc, D}, to_f32_bytes(gs)});
+        mlx_ts.push_back({pp + "workspace_entry.gm", "F32", {hc, D}, to_f32_bytes(gm_raw)});
+        mlx_ts.push_back({pp + "workspace_entry.gm_tanh", "F32", {hc, D}, to_f32_bytes(gm_tanh)});
+        sushi_ts.push_back({pp + "workspace_entry.gs_tanh", "F32", {hc, D}, to_f32_bytes(gs)});
+        sushi_ts.push_back({pp + "workspace_entry.gm", "F32", {hc, D}, to_f32_bytes(gm_tanh)});
+
+        for (int lid : {15, 27}) {
+            const std::string mp = pp + "mixer." + std::to_string(lid) + ".";
+            const auto g_raw = rand_vec(S, rng, 0.05f);
+            const auto dk_raw = rand_vec(S, rng, 0.05f);
+            std::vector<float> g_tanh(S), opdk_raw(S), opdk_tanh(S);
+            for (int i = 0; i < S; ++i) {
+                g_tanh[i] = std::tanh(g_raw[i]);
+                opdk_raw[i] = 1.0f + dk_raw[i];
+                opdk_tanh[i] = 1.0f + std::tanh(dk_raw[i]);
+            }
+            mlx_ts.push_back({mp + "gamma", "F32", {hc, D}, to_f32_bytes(g_raw)});
+            mlx_ts.push_back({mp + "gamma_tanh", "F32", {hc, D}, to_f32_bytes(g_tanh)});
+            mlx_ts.push_back({mp + "one_plus_dkappa", "F32", {hc, D}, to_f32_bytes(opdk_raw)});
+            mlx_ts.push_back({mp + "one_plus_dkappa_tanh", "F32", {hc, D}, to_f32_bytes(opdk_tanh)});
+            sushi_ts.push_back({mp + "gamma", "F32", {hc, D}, to_f32_bytes(g_tanh)});
+            sushi_ts.push_back({mp + "one_plus_dkappa", "F32", {hc, D}, to_f32_bytes(opdk_tanh)});
+        }
+    }
+
+    write_st(tmp_root / "mlx" / "loop_adapter_mlx.safetensors", mlx_ts);
+    write_json(tmp_root / "mlx" / "loop_adapter_mlx.json", false);
+    write_st(tmp_root / "sushi" / "loop_adapter_mlx.safetensors", sushi_ts);
+    write_json(tmp_root / "sushi" / "loop_adapter_mlx.json", true);
+
+    const auto wm = load_qwen4_loop_adapter((tmp_root / "mlx").string());
+    const auto ws = load_qwen4_loop_adapter((tmp_root / "sushi").string());
+    if (wm.entry_norm_s != ws.entry_norm_s || wm.entry_a_bf16 != ws.entry_a_bf16 ||
+        wm.passes.size() != 2 || ws.passes.size() != 2 ||
+        wm.passes[0].gm_eff != ws.passes[0].gm_eff ||
+        wm.passes[1].mixer_gates[0].gamma_eff != ws.passes[1].mixer_gates[0].gamma_eff ||
+        wm.passes[1].mixer_gates[1].one_plus_dkappa_eff != ws.passes[1].mixer_gates[1].one_plus_dkappa_eff) {
+        std::fprintf(stderr, "FAIL loop_adapter_loader: mlx vs sushi_compat mismatch\n");
+        std::exit(1);
+    }
+
+    // Verify LoRA-containing sidecar is cleanly rejected.
+    auto bad_ts = sushi_ts;
+    bad_ts.push_back({"coda.layers.28.self_attn.q_proj.a_t", "BF16", {D, 4}, to_bf16_bytes(rand_vec(D * 4, rng, 0.01f))});
+    write_st(tmp_root / "lora_bad" / "loop_adapter_mlx.safetensors", bad_ts);
+    write_json(tmp_root / "lora_bad" / "loop_adapter_mlx.json", true);
+    bool threw = false;
+    try {
+        (void) load_qwen4_loop_adapter((tmp_root / "lora_bad").string());
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    if (!threw) {
+        std::fprintf(stderr, "FAIL loop_adapter_loader: expected rejection of LoRA-containing sidecar\n");
+        std::exit(1);
+    }
+
+    // End-to-end GPU WorkspaceEntry + Mixer forward pass using loaded BF16 transposed weights vs FP64 reference.
+    const int rows = 3;
+    const auto anc = rand_vec((size_t) rows * S, rng, 1.5f);
+    const auto sprev = rand_vec((size_t) rows * S, rng, 1.5f);
+    float *d_anc = nullptr, *d_sp = nullptr, *d_ns = nullptr, *d_na = nullptr;
+    float *d_gs = nullptr, *d_gm = nullptr, *d_cat = nullptr, *d_stats = nullptr, *d_lo = nullptr, *d_del = nullptr, *d_out = nullptr;
+    uint16_t *d_ea = nullptr, *d_eb = nullptr;
+    ck(cudaMalloc(&d_anc, anc.size() * 4), "m");
+    ck(cudaMalloc(&d_sp, sprev.size() * 4), "m");
+    ck(cudaMalloc(&d_ns, S * 4), "m");
+    ck(cudaMalloc(&d_na, S * 4), "m");
+    ck(cudaMalloc(&d_gs, S * 4), "m");
+    ck(cudaMalloc(&d_gm, S * 4), "m");
+    ck(cudaMalloc(&d_cat, (size_t) rows * 2 * S * 4), "m");
+    ck(cudaMalloc(&d_stats, (size_t) rows * hc * 2 * 4), "m");
+    ck(cudaMalloc(&d_lo, (size_t) rows * R * 4), "m");
+    ck(cudaMalloc(&d_del, (size_t) rows * S * 4), "m");
+    ck(cudaMalloc(&d_out, (size_t) rows * S * 4), "m");
+    ck(cudaMalloc(&d_ea, wm.entry_a_bf16.size() * 2), "m");
+    ck(cudaMalloc(&d_eb, wm.entry_b_bf16.size() * 2), "m");
+    ck(cudaMemcpy(d_anc, anc.data(), anc.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_sp, sprev.data(), sprev.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_ns, wm.entry_norm_s.data(), S * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_na, wm.entry_norm_a.data(), S * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_gs, wm.passes[0].gs_tanh.data(), S * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_gm, wm.passes[0].gm_eff.data(), S * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_ea, wm.entry_a_bf16.data(), wm.entry_a_bf16.size() * 2, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_eb, wm.entry_b_bf16.data(), wm.entry_b_bf16.size() * 2, cudaMemcpyHostToDevice), "c");
+
+    q4_loop_entry_prep(d_anc, d_sp, d_ns, d_na, d_cat, d_stats, D, hc, rows, 1e-6f, false, st);
+    gemv_bf16(d_ea, d_cat, d_lo, 2 * S, R, R, rows, st);
+    gemv_bf16(d_eb, d_lo, d_del, R, S, S, rows, st);
+    q4_loop_entry_combine(d_anc, d_cat, d_del, d_stats, d_gs, d_gm, d_out, D, hc, rows, 1e-6f, true, st);
+    ck(cudaStreamSynchronize(st), "sync");
+
+    std::vector<float> out_got(anc.size());
+    ck(cudaMemcpy(out_got.data(), d_out, out_got.size() * 4, cudaMemcpyDeviceToHost), "c");
+
+    // FP64 reference using exact BF16-rounded weight values
+    std::vector<float> out_ref(anc.size());
+    for (int t = 0; t < rows; ++t) {
+        std::vector<double> cat((size_t) 2 * S);
+        std::vector<double> rms_a_v(hc), s_scale_v(hc);
+        for (int c = 0; c < hc; ++c) {
+            double ss_s = 0, ss_a = 0;
+            for (int d = 0; d < D; ++d) {
+                const size_t i = (size_t) (t * hc + c) * D + d;
+                ss_s += (double) sprev[i] * sprev[i];
+                ss_a += (double) anc[i] * anc[i];
+            }
+            const double rms_s = std::sqrt(ss_s / D + 1e-6);
+            const double rms_a = std::sqrt(ss_a / D + 1e-6);
+            rms_a_v[c] = rms_a;
+            double ss_ns = 0;
+            for (int d = 0; d < D; ++d) {
+                const size_t i = (size_t) (t * hc + c) * D + d;
+                const size_t wi = (size_t) c * D + d;
+                const double ns = (double) sprev[i] / rms_s * (1.0 + ns_w[wi]);
+                const double na = (double) anc[i] / rms_a * (1.0 + na_w[wi]);
+                cat[wi] = ns;
+                cat[S + wi] = na;
+                ss_ns += ns * ns;
+            }
+            s_scale_v[c] = rms_a / std::sqrt(ss_ns / D + 1e-6);
+        }
+        std::vector<double> lo(R, 0.0);
+        for (int r = 0; r < R; ++r) {
+            for (int k = 0; k < 2 * S; ++k) {
+                const double wv = qwen4_loop_detail::bf16_to_f32_scalar(wm.entry_a_bf16[(size_t) r * (2 * S) + k]);
+                lo[r] += cat[k] * wv;
+            }
+        }
+        std::vector<double> del(S, 0.0);
+        for (int o = 0; o < S; ++o) {
+            for (int r = 0; r < R; ++r) {
+                const double wv = qwen4_loop_detail::bf16_to_f32_scalar(wm.entry_b_bf16[(size_t) o * R + r]);
+                del[o] += lo[r] * wv;
+            }
+        }
+        for (int c = 0; c < hc; ++c) {
+            double ss_d = 0;
+            for (int d = 0; d < D; ++d) ss_d += del[(size_t) c * D + d] * del[(size_t) c * D + d];
+            const double d_sc = rms_a_v[c] / std::sqrt(ss_d / D + 1e-6);
+            for (int d = 0; d < D; ++d) {
+                const size_t i = (size_t) (t * hc + c) * D + d;
+                const size_t wi = (size_t) c * D + d;
+                const double s_hat = cat[wi] * s_scale_v[c];
+                out_ref[i] = (float) ((double) anc[i] + wm.passes[0].gs_tanh[wi] * (s_hat - anc[i]) +
+                                      wm.passes[0].gm_eff[wi] * (del[wi] * d_sc));
+            }
+        }
+    }
+    const float md = max_diff(out_got, out_ref);
+    if (md > 5e-5f) {
+        std::fprintf(stderr, "FAIL loop_adapter_loader end-to-end GPU entry: max_diff=%.2e\n", md);
+        std::exit(1);
+    }
+
+    cudaFree(d_anc); cudaFree(d_sp); cudaFree(d_ns); cudaFree(d_na);
+    cudaFree(d_gs); cudaFree(d_gm); cudaFree(d_cat); cudaFree(d_stats);
+    cudaFree(d_lo); cudaFree(d_del); cudaFree(d_out); cudaFree(d_ea); cudaFree(d_eb);
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+
+    // Optional verification against a real downloaded sidecar directory if provided.
+    if (const char* real_dir = std::getenv("STRATA_TEST_LOOP_ADAPTER_DIR"); real_dir && *real_dir) {
+        const auto real_w = load_qwen4_loop_adapter(real_dir);
+        const int rhc = real_w.cfg.hc_count;
+        const int rD = real_w.cfg.hidden_size;
+        const int rS = rhc * rD;
+        const int rRe = real_w.cfg.entry_rank;
+        const int rRm = real_w.cfg.mixer_rank;
+        const int rrows = 2;
+        const auto ranc = rand_vec((size_t) rrows * rS, rng, 1.5f);
+        const auto rsp = rand_vec((size_t) rrows * rS, rng, 1.5f);
+        float *da = nullptr, *ds = nullptr, *dns = nullptr, *dna = nullptr, *dgs = nullptr, *dgm = nullptr;
+        float *dcat = nullptr, *dstat = nullptr, *dlo = nullptr, *ddel = nullptr, *dout = nullptr;
+        uint16_t *dea = nullptr, *deb = nullptr;
+        ck(cudaMalloc(&da, ranc.size() * 4), "m");
+        ck(cudaMalloc(&ds, rsp.size() * 4), "m");
+        ck(cudaMalloc(&dns, (size_t) rS * 4), "m");
+        ck(cudaMalloc(&dna, (size_t) rS * 4), "m");
+        ck(cudaMalloc(&dgs, (size_t) rS * 4), "m");
+        ck(cudaMalloc(&dgm, (size_t) rS * 4), "m");
+        ck(cudaMalloc(&dcat, (size_t) rrows * 2 * rS * 4), "m");
+        ck(cudaMalloc(&dstat, (size_t) rrows * rhc * 2 * 4), "m");
+        ck(cudaMalloc(&dlo, (size_t) rrows * std::max(rRe, rRm) * 4), "m");
+        ck(cudaMalloc(&ddel, (size_t) rrows * rS * 4), "m");
+        ck(cudaMalloc(&dout, (size_t) rrows * rS * 4), "m");
+        ck(cudaMalloc(&dea, real_w.entry_a_bf16.size() * 2), "m");
+        ck(cudaMalloc(&deb, real_w.entry_b_bf16.size() * 2), "m");
+        ck(cudaMemcpy(da, ranc.data(), ranc.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(ds, rsp.data(), rsp.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dns, real_w.entry_norm_s.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dna, real_w.entry_norm_a.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dea, real_w.entry_a_bf16.data(), real_w.entry_a_bf16.size() * 2, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(deb, real_w.entry_b_bf16.data(), real_w.entry_b_bf16.size() * 2, cudaMemcpyHostToDevice), "c");
+
+        float worst_entry = 0.0f, worst_mixer = 0.0f;
+        for (size_t pi = 0; pi < real_w.passes.size(); ++pi) {
+            ck(cudaMemcpy(dns, real_w.entry_norm_s.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(dgs, real_w.passes[pi].gs_tanh.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(dgm, real_w.passes[pi].gm_eff.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+            q4_loop_entry_prep(da, ds, dns, dna, dcat, dstat, rD, rhc, rrows, 1e-6f, real_w.cfg.s_hat_mul_ref_rms, st);
+            gemv_bf16(dea, dcat, dlo, 2 * rS, rRe, rRe, rrows, st);
+            gemv_bf16(deb, dlo, ddel, rRe, rS, rS, rrows, st);
+            q4_loop_entry_combine(da, dcat, ddel, dstat, dgs, dgm, dout, rD, rhc, rrows, 1e-6f, real_w.cfg.delta_rms_match, st);
+            ck(cudaStreamSynchronize(st), "sync");
+            std::vector<float> got(ranc.size()), del_h(ranc.size());
+            ck(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost), "c");
+            ck(cudaMemcpy(del_h.data(), ddel, del_h.size() * 4, cudaMemcpyDeviceToHost), "c");
+            // Verify entry combine + rms_match on real weights vs FP64 host reference
+            std::vector<float> ref(ranc.size());
+            for (int t = 0; t < rrows; ++t) {
+                for (int c = 0; c < rhc; ++c) {
+                    double ss_s = 0, ss_a = 0, ss_d = 0;
+                    for (int d = 0; d < rD; ++d) {
+                        const size_t i = (size_t) (t * rhc + c) * rD + d;
+                        ss_s += (double) rsp[i] * rsp[i];
+                        ss_a += (double) ranc[i] * ranc[i];
+                        ss_d += (double) del_h[i] * del_h[i];
+                    }
+                    const double rms_s = std::sqrt(ss_s / rD + 1e-6);
+                    const double rms_a = std::sqrt(ss_a / rD + 1e-6);
+                    const double rms_d = std::sqrt(ss_d / rD + 1e-6);
+                    double ss_ns = 0;
+                    std::vector<double> ns_v(rD);
+                    for (int d = 0; d < rD; ++d) {
+                        const size_t i = (size_t) (t * rhc + c) * rD + d;
+                        const size_t wi = (size_t) c * rD + d;
+                        ns_v[d] = (double) rsp[i] / rms_s * real_w.entry_norm_s[wi];
+                        ss_ns += ns_v[d] * ns_v[d];
+                    }
+                    const double s_sc = real_w.cfg.s_hat_mul_ref_rms ? rms_a : (rms_a / std::sqrt(ss_ns / rD + 1e-6));
+                    const double d_sc = real_w.cfg.delta_rms_match ? (rms_a / rms_d) : 1.0;
+                    for (int d = 0; d < rD; ++d) {
+                        const size_t i = (size_t) (t * rhc + c) * rD + d;
+                        const size_t wi = (size_t) c * rD + d;
+                        ref[i] = (float) ((double) ranc[i] + real_w.passes[pi].gs_tanh[wi] * (ns_v[d] * s_sc - ranc[i]) +
+                                          real_w.passes[pi].gm_eff[wi] * (del_h[i] * d_sc));
+                    }
+                }
+            }
+            worst_entry = std::max(worst_entry, max_diff(got, ref));
+
+            // Test every mixer layer on real weights
+            for (size_t mi = 0; mi < real_w.mixers.size(); ++mi) {
+                uint16_t *dma = nullptr, *dmb = nullptr;
+                ck(cudaMalloc(&dma, real_w.mixers[mi].mix_a_bf16.size() * 2), "m");
+                ck(cudaMalloc(&dmb, real_w.mixers[mi].mix_b_bf16.size() * 2), "m");
+                ck(cudaMemcpy(dma, real_w.mixers[mi].mix_a_bf16.data(), real_w.mixers[mi].mix_a_bf16.size() * 2, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(dmb, real_w.mixers[mi].mix_b_bf16.data(), real_w.mixers[mi].mix_b_bf16.size() * 2, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(dns, real_w.mixers[mi].norm.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(dgs, real_w.passes[pi].mixer_gates[mi].one_plus_dkappa_eff.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(dgm, real_w.passes[pi].mixer_gates[mi].gamma_eff.data(), (size_t) rS * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(dout, ranc.data(), ranc.size() * 4, cudaMemcpyHostToDevice), "c");
+                q4_gr_norm_quant(ds, dns, dcat, nullptr, rD, rhc, rrows, 1e-6f, st);
+                gemv_bf16(dma, dcat, dlo, rS, rRm, rRm, rrows, st);
+                gemv_bf16(dmb, dlo, ddel, rRm, rS, rS, rrows, st);
+                q4_loop_mixer_combine(dout, ddel, dgs, dgm, rD, rhc, rrows, 1e-6f, real_w.cfg.delta_rms_match, st);
+                ck(cudaStreamSynchronize(st), "sync");
+                ck(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost), "c");
+                ck(cudaMemcpy(del_h.data(), ddel, del_h.size() * 4, cudaMemcpyDeviceToHost), "c");
+                for (int t = 0; t < rrows; ++t) {
+                    for (int c = 0; c < rhc; ++c) {
+                        double ss_x = 0, ss_d = 0;
+                        for (int d = 0; d < rD; ++d) {
+                            const size_t i = (size_t) (t * rhc + c) * rD + d;
+                            ss_x += (double) ranc[i] * ranc[i];
+                            ss_d += (double) del_h[i] * del_h[i];
+                        }
+                        const double d_sc = real_w.cfg.delta_rms_match
+                                                ? (std::sqrt(ss_x / rD + 1e-6) / std::sqrt(ss_d / rD + 1e-6))
+                                                : 1.0;
+                        for (int d = 0; d < rD; ++d) {
+                            const size_t i = (size_t) (t * rhc + c) * rD + d;
+                            const size_t wi = (size_t) c * rD + d;
+                            ref[i] = (float) ((double) real_w.passes[pi].mixer_gates[mi].one_plus_dkappa_eff[wi] * ranc[i] +
+                                              real_w.passes[pi].mixer_gates[mi].gamma_eff[wi] * (del_h[i] * d_sc));
+                        }
+                    }
+                }
+                worst_mixer = std::max(worst_mixer, max_diff(got, ref));
+                cudaFree(dma); cudaFree(dmb);
+            }
+        }
+        cudaFree(da); cudaFree(ds); cudaFree(dns); cudaFree(dna); cudaFree(dgs); cudaFree(dgm);
+        cudaFree(dcat); cudaFree(dstat); cudaFree(dlo); cudaFree(ddel); cudaFree(dout); cudaFree(dea); cudaFree(deb);
+        if (worst_entry > 1e-5f || worst_mixer > 1e-5f) {
+            std::fprintf(stderr, "FAIL real loop adapter GPU parity: entry=%.2e mixer=%.2e\n", worst_entry, worst_mixer);
+            std::exit(1);
+        }
+        std::printf("PASS real loop adapter GPU parity (%s): core=L%d..L%d, T=%d, hc=%d, D=%d, R=%d, "
+                    "mixers=%zu, entry_diff=%.2e, mixer_diff=%.2e\n",
+                    real_dir, real_w.cfg.core_start, real_w.cfg.core_end - 1, real_w.cfg.num_passes,
+                    rhc, rD, rRe, real_w.mixers.size(), worst_entry, worst_mixer);
+    }
+
+    std::printf("PASS loop_adapter_loader (mlx==sushi_compat exact, LoRA guard, GPU entry max_diff=%.2e)\n", md);
+}
 #endif
 
 void test_route_rows_nan_safety(cudaStream_t st) {
@@ -1013,6 +1584,8 @@ int main() {
     test_gr_fused_gemv_and_swiglu(rng, st);
     test_moe_combine_gr_write(rng, st);
     test_mul_sigmoid_q8_1(rng, st);
+    test_loop_kernels(rng, st);
+    test_loop_adapter_loader(rng, st);
 #endif
     test_route_rows_nan_safety(st);
     ck(cudaStreamDestroy(st), "destroy");
