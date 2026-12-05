@@ -897,7 +897,8 @@ q4_qsa_merge_kernel(const float* __restrict__ part_acc, const float* __restrict_
 }
 
 // Single-pass batched sparse GQA kernel for prefill (rows > 16): grid = (n_kv, rows), block = 256.
-template <bool IS_Q8, int G_MAX>
+// G8: exactly eight query heads a KV head (Qwen4), the instance with the register path below.
+template <bool IS_Q8, int G_MAX, bool G8 = false>
 __global__ void __launch_bounds__(256)
 q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
                            const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
@@ -905,6 +906,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                            float* __restrict__ out, int dim, int n_head, int n_kv, float scale, int ring) {
     __shared__ __align__(16) float sq[G_MAX][256];
     __shared__ float sp[G_MAX][kQsaChunk];
+    __shared__ __align__(16) float spt[kQsaChunk][G_MAX];  // the chunk's weights by key, for float4 reads in the V sum
     __shared__ int scell[kQsaChunk];
     __shared__ float s_m[G_MAX];
     __shared__ float s_l[G_MAX];
@@ -932,6 +934,22 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
 #pragma unroll
     for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
 
+    // Eight query heads a KV head (Qwen4): each lane keeps its eight dimensions of the eight queries in registers
+    // instead of reading them from shared memory for every key, and the eight dot products are summed across the warp
+    // in one transposed reduction (9 shuffles instead of 40). The pairs added are the ones warp_sum() adds (xor 16, 8,
+    // 4, 2, 1), so every score has the same bits.
+    static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
+    constexpr bool g8 = G8;
+    float qr[8][8];
+    if constexpr (g8) {
+        const int d0 = lane * 8;
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qr[h][j] = (d0 < dim) ? sq[h][d0 + j] : 0.0f;
+        }
+    }
+
     for (int c0 = 0; c0 < n_ids; c0 += kQsaChunk) {
         const int n_here = min(kQsaChunk, n_ids - c0);
         if (tid < kQsaChunk) {
@@ -941,6 +959,45 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         }
         __syncthreads();
 
+        if constexpr (g8) {
+            for (int c = warp; c < n_here; c += 8) {
+                const size_t row = (size_t) scell[c];
+                float dot[8];
+#pragma unroll
+                for (int h = 0; h < 8; ++h) dot[h] = 0.0f;
+                const int d0 = lane * 8;
+                if (d0 < dim) {
+                    float k8[8];
+                    load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) {
+                        dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
+                                  k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
+                    }
+                }
+                const bool b16 = (lane & 16) != 0;
+                float r4[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float keep = b16 ? dot[j + 4] : dot[j];
+                    const float send = b16 ? dot[j] : dot[j + 4];
+                    r4[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16, WARP);
+                }
+                const bool b8 = (lane & 8) != 0;
+                float r2[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const float keep = b8 ? r4[j + 2] : r4[j];
+                    const float send = b8 ? r4[j] : r4[j + 2];
+                    r2[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8, WARP);
+                }
+                const bool b4 = (lane & 4) != 0;
+                float t = (b4 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, b4 ? r2[0] : r2[1], 4, WARP);
+                t += __shfl_xor_sync(0xffffffffu, t, 2, WARP);
+                t += __shfl_xor_sync(0xffffffffu, t, 1, WARP);
+                if ((lane & 3) == 0) sp[(b4 ? 1 : 0) + (b8 ? 2 : 0) + (b16 ? 4 : 0)][c] = t * scale;
+            }
+        } else
         for (int c = warp; c < n_here; c += 8) {
             const size_t row = (size_t) scell[c];
             float dot[G_MAX];
@@ -973,8 +1030,8 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             const float w0 = (lane < n_here) ? expf(s0 - m_new) : 0.0f;
             const float w1 = (lane + 32 < n_here) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
-            if (lane < n_here) sp[h][lane] = w0;
-            if (lane + 32 < n_here) sp[h][lane + 32] = w1;
+            if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
+            if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
             if (lane == 0) {
                 s_alpha[h] = alpha;
                 s_m[h] = m_new;
@@ -985,9 +1042,25 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
 
         if (tid < dim) {
             for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
-            for (int c = 0; c < n_here; ++c) {
-                const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
-                for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+            if constexpr (g8) {
+                for (int c = 0; c < n_here; ++c) {
+                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+                    const float4 wa = *reinterpret_cast<const float4*>(&spt[c][0]);
+                    const float4 wb = *reinterpret_cast<const float4*>(&spt[c][4]);
+                    acc[0] = fmaf(wa.x, v, acc[0]);
+                    acc[1] = fmaf(wa.y, v, acc[1]);
+                    acc[2] = fmaf(wa.z, v, acc[2]);
+                    acc[3] = fmaf(wa.w, v, acc[3]);
+                    acc[4] = fmaf(wb.x, v, acc[4]);
+                    acc[5] = fmaf(wb.y, v, acc[5]);
+                    acc[6] = fmaf(wb.z, v, acc[6]);
+                    acc[7] = fmaf(wb.w, v, acc[7]);
+                }
+            } else {
+                for (int c = 0; c < n_here; ++c) {
+                    const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+                    for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+                }
             }
         }
         __syncthreads();
@@ -1966,7 +2039,16 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
     } else {
         const dim3 blocks(n_kv, rows);
-        if (is_q8) {
+        if (G == 8) {
+            if (is_q8)
+                q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring);
+            else
+                q4_qsa_attend_batch_kernel<false, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring);
+        } else if (is_q8) {
             if (G <= 8)
                 q4_qsa_attend_batch_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
