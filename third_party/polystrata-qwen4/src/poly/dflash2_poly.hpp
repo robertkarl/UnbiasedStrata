@@ -43,6 +43,7 @@ public:
     struct LoadOptions {
         WeightQuant quant = WeightQuant::kAuto;
         bool codebook_q4 = false;     ///< quantize selector codebooks to Q4_0 rows (~183 MiB VRAM saved)
+        bool head_q4 = false;         ///< opt-in 4-bit (Q4_0) draft LM head copy (CUDA & HIP; target head untouched)
         int target_n_layer = 0;       ///< if > 0, enforces 0 <= tap < target_n_layer for every tap layer
         int target_n_embd = 0;        ///< if > 0, enforces hidden_size == target_n_embd
         int target_n_vocab = 0;       ///< if > 0, enforces draft vocab <= target_n_vocab

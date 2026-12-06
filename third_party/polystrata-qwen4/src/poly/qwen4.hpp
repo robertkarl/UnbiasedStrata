@@ -294,6 +294,7 @@ private:
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
     void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
+    void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
@@ -345,6 +346,14 @@ private:
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;
+    std::string draft_vocab_file_;   ///< opt-in curated draft vocabulary path (--draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE)
+    std::vector<int32_t> draft_vocab_ids_;   ///< validated int32 token IDs from draft_vocab_file_ (empty = off)
+    bool draft_head_q4_ = false;     ///< opt-in 4-bit (Q4_0) draft LM head (--draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1)
+    int32_t* mtp_dvocab_ = nullptr;  ///< device token-id remap table for curated MTP draft vocab
+    void* mtp_head_q4_ = nullptr;    ///< planar Q4_0 copy of MTP draft head
+    void* mtp_head_q4_act_ = nullptr;///< planar Q8_0 activation scratch for MTP Q4_0 draft head
+    void* mtp_head_sub_ = nullptr;   ///< gathered subset rows of output_ for curated MTP draft vocab (non-Q4)
+    int mtp_head_rows_ = 0;          ///< active row count of mtp_head_q4_ / mtp_head_sub_
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]

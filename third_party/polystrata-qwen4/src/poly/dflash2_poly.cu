@@ -5,6 +5,7 @@
 // links only public headers (strata/kernels/dp4a.hpp, strata/kernels/native_mmvq.hpp, strata/kernels/gfx_arch.hpp,
 // strata/poly/kernels.hpp) plus hip_compat on HIP builds.
 #include "dflash2_poly.hpp"
+#include "draft_head_q4.hpp"
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -2476,6 +2477,7 @@ struct DFlash2Drafter::Impl {
     Config cfg;
     WeightQuant wquant = WeightQuant::kQ4_0;
     bool cb_q4 = false;
+    bool head_q4 = false;
     bool loaded = false;
     bool bound_embed = false;
     bool bound_head = false;
@@ -2511,7 +2513,10 @@ struct DFlash2Drafter::Impl {
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     int32_t* dvocab = nullptr;       // owned if draft_vocab provided
-    uint8_t* dhead = nullptr;        // owned if draft_vocab provided
+    uint8_t* dhead = nullptr;        // owned if draft_vocab provided (non-Q4 path)
+    void* q4_head = nullptr;         // owned if head_q4 enabled (planar Q4_0 draft LM head)
+    void* q4_act = nullptr;          // owned if head_q4 enabled (planar Q8_0 activation scratch)
+    uint64_t head_vram = 0;          // bytes owned by current bind_head() (subtracted on rebind)
 
     // Streams, events, graphs
     cudaStream_t cs = nullptr;
@@ -2641,6 +2646,11 @@ struct DFlash2Drafter::Impl {
         dvocab = nullptr;
         fr(dhead);
         dhead = nullptr;
+        fr(q4_head);
+        q4_head = nullptr;
+        fr(q4_act);
+        q4_act = nullptr;
+        head_vram = 0;
         fr(d_meta);
         d_meta = nullptr;
         if (h_meta) {
@@ -3113,31 +3123,35 @@ struct DFlash2Drafter::Impl {
                 cudaEventRecord(ev_hs[1], cs2);
             }
 
-            // Target LM head
-            if (head_type == 0u) {
-                gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
-                         ndraft, st);
-            } else if (head_type == 30u) {
-                gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
-                          ndraft, st);
+            // Target LM head (or opt-in planar Q4_0 draft head)
+            if (q4_head != nullptr) {
+                q4_draft_head_gemv(q4_head, mask_rows, q4_act, logits, N, n_dvocab, ndraft, head_scale, st);
             } else {
-                kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                static const int il_env = [] {
-                    const char* e = std::getenv("STRATA_POLY_DF2_HEAD_IL");
-                    if (!e || !*e) return -1;
-                    return e[0] == '0' ? 0 : 1;
-                }();
-                // Measured on RTX 4090 D: direct native_mmvq is ~30-34 us faster than native_mmvq_il on Q6_K (type 14).
-                const bool il_on = (il_env >= 0) ? (il_env != 0) : (head_type != 14u);
-                if (il_on && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
-                    kernels::native_q8_1_interleave(xq_head, xil_head, N, ndraft, st);
-                    kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N, (int) n_dvocab,
-                                            ndraft, st);
+                if (head_type == 0u) {
+                    gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
+                             ndraft, st);
+                } else if (head_type == 30u) {
+                    gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab,
+                              (int) n_dvocab, ndraft, st);
                 } else {
-                    kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                    kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
+                    static const int il_env = [] {
+                        const char* e = std::getenv("STRATA_POLY_DF2_HEAD_IL");
+                        if (!e || !*e) return -1;
+                        return e[0] == '0' ? 0 : 1;
+                    }();
+                    // Measured on RTX 4090 D: direct native_mmvq is ~30-34 us faster than native_mmvq_il on Q6_K (type 14).
+                    const bool il_on = (il_env >= 0) ? (il_env != 0) : (head_type != 14u);
+                    if (il_on && kernels::native_mmvq_il_supported((int) head_type, ndraft, (int) n_dvocab)) {
+                        kernels::native_q8_1_interleave(xq_head, xil_head, N, ndraft, st);
+                        kernels::native_mmvq_il((int) head_type, head_w, xq_head, xil_head, logits, N, (int) n_dvocab,
+                                                ndraft, st);
+                    } else {
+                        kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                    }
                 }
+                if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
             }
-            if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
 
             // Top-16 per draft row
             float* cval = reinterpret_cast<float*>(topscratch);
@@ -3410,6 +3424,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     impl_->wquant = wq;
     impl_->cb_q4 = opts.codebook_q4;
     if (const char* e = std::getenv("STRATA_POLY_DF2_CB_Q4"); e && *e) impl_->cb_q4 = (e[0] == '1');
+    impl_->head_q4 = opts.head_q4;
 
     // 3. Open model.safetensors & validate all tensor names/shapes
     SafeTensorsFile st;
@@ -3918,7 +3933,17 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         err = "dflash2_poly: invalid head_w_dev or head_rows";
         return false;
     }
-    if (head_type != 0u && head_type != 30u && !kernels::native_mmvq_supported((int) head_type)) {
+    if (impl_->head_q4) {
+        if (!q4_draft_head_type_supported(head_type)) {
+            err = "dflash2_poly: head_q4 does not support head GGUF type " + std::to_string(head_type);
+            return false;
+        }
+        const int align = q4_draft_head_type_align(head_type);
+        if ((impl_->cfg.hidden_size % align) != 0) {
+            err = "dflash2_poly: head_q4 requires hidden_size divisible by " + std::to_string(align);
+            return false;
+        }
+    } else if (head_type != 0u && head_type != 30u && !kernels::native_mmvq_supported((int) head_type)) {
         err = "dflash2_poly: unsupported head GGUF type " + std::to_string(head_type);
         return false;
     }
@@ -3933,25 +3958,116 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         cudaFree(impl_->dhead);
         impl_->dhead = nullptr;
     }
+    if (impl_->q4_head) {
+        cudaFree(impl_->q4_head);
+        impl_->q4_head = nullptr;
+    }
+    if (impl_->q4_act) {
+        cudaFree(impl_->q4_act);
+        impl_->q4_act = nullptr;
+    }
     if (impl_->logits) {
         cudaFree(impl_->logits);
         impl_->logits = nullptr;
     }
+    if (impl_->vram >= impl_->head_vram) impl_->vram -= impl_->head_vram;
+    impl_->head_vram = 0;
+    impl_->bound_head = false;
+
+    auto free_new_head = [&]() {
+        if (impl_->dvocab) {
+            cudaFree(impl_->dvocab);
+            impl_->dvocab = nullptr;
+        }
+        if (impl_->dhead) {
+            cudaFree(impl_->dhead);
+            impl_->dhead = nullptr;
+        }
+        if (impl_->q4_head) {
+            cudaFree(impl_->q4_head);
+            impl_->q4_head = nullptr;
+        }
+        if (impl_->q4_act) {
+            cudaFree(impl_->q4_act);
+            impl_->q4_act = nullptr;
+        }
+    };
 
     const int N = impl_->cfg.hidden_size;
     const void* active_head = head_w_dev;
     int64_t active_rows = head_rows;
+    uint64_t added_vram = 0;
 
     if (!draft_vocab.empty()) {
-        const size_t row_bytes = (head_type == 0u)    ? ((size_t) N * 4u)
-                                 : (head_type == 30u) ? ((size_t) N * 2u)
-                                                      : kernels::native_mmvq_weight_bytes((int) head_type, N, 1);
         for (int32_t id : draft_vocab) {
             if (id < 0 || id >= head_rows) {
                 err = "dflash2_poly: draft_vocab id out of range";
                 return false;
             }
         }
+        active_rows = (int64_t) draft_vocab.size();
+    }
+
+    if ((active_rows + kTopBlocks - 1) / kTopBlocks > kTopChunkMax) {
+        err = "dflash2_poly: head_rows exceeds top-k capacity";
+        return false;
+    }
+
+    if (impl_->head_q4) {
+        size_t dv_bytes = 0;
+        if (!draft_vocab.empty()) {
+            dv_bytes = draft_vocab.size() * sizeof(int32_t);
+            if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess) {
+                err = "dflash2_poly: draft vocab index table does not fit in VRAM";
+                return false;
+            }
+            cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice);
+        }
+        const size_t q4_bytes = q4_draft_head_bytes(N, active_rows);
+        const size_t act_bytes = q4_draft_head_act_bytes(N, kMaxDrafts);
+        if (cudaMalloc(&impl_->q4_head, q4_bytes) != cudaSuccess ||
+            cudaMalloc(&impl_->q4_act, act_bytes) != cudaSuccess) {
+            if (impl_->dvocab) {
+                cudaFree(impl_->dvocab);
+                impl_->dvocab = nullptr;
+            }
+            if (impl_->q4_head) {
+                cudaFree(impl_->q4_head);
+                impl_->q4_head = nullptr;
+            }
+            if (impl_->q4_act) {
+                cudaFree(impl_->q4_act);
+                impl_->q4_act = nullptr;
+            }
+            err = "dflash2_poly: Q4_0 draft head does not fit in VRAM";
+            return false;
+        }
+        try {
+            q4_draft_head_pack(head_w_dev, head_type, N, head_rows, impl_->dvocab, active_rows, impl_->q4_head,
+                               impl_->cs);
+        } catch (const std::exception& ex) {
+            cudaFree(impl_->q4_head);
+            impl_->q4_head = nullptr;
+            cudaFree(impl_->q4_act);
+            impl_->q4_act = nullptr;
+            if (impl_->dvocab) {
+                cudaFree(impl_->dvocab);
+                impl_->dvocab = nullptr;
+            }
+            err = std::string("dflash2_poly: Q4_0 draft head pack failed: ") + ex.what();
+            return false;
+        }
+        if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+            free_new_head();
+            err = "dflash2_poly: Q4_0 draft head pack sync failed";
+            return false;
+        }
+        added_vram += dv_bytes + q4_bytes + act_bytes;
+        active_head = impl_->q4_head;
+    } else if (!draft_vocab.empty()) {
+        const size_t row_bytes = (head_type == 0u)    ? ((size_t) N * 4u)
+                                 : (head_type == 30u) ? ((size_t) N * 2u)
+                                                      : kernels::native_mmvq_weight_bytes((int) head_type, N, 1);
         const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
         const size_t dh_bytes = draft_vocab.size() * row_bytes;
         if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess ||
@@ -3972,24 +4088,38 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
                                                                    (int64_t) row_bytes, impl_->dvocab,
                                                                    (int64_t) draft_vocab.size(), impl_->dhead);
         if (cudaDeviceSynchronize() != cudaSuccess) {
+            free_new_head();
             err = "dflash2_poly: draft head gather failed";
             return false;
         }
-        impl_->vram += dv_bytes + dh_bytes;
+        added_vram += dv_bytes + dh_bytes;
         active_head = impl_->dhead;
-        active_rows = (int64_t) draft_vocab.size();
     }
 
-    if ((active_rows + kTopBlocks - 1) / kTopBlocks > kTopChunkMax) {
-        err = "dflash2_poly: head_rows exceeds top-k capacity";
-        return false;
-    }
     const size_t logits_bytes = (size_t) kMaxDrafts * (size_t) active_rows * sizeof(float);
     if (cudaMalloc((void**) &impl_->logits, logits_bytes) != cudaSuccess) {
+        if (impl_->dvocab) {
+            cudaFree(impl_->dvocab);
+            impl_->dvocab = nullptr;
+        }
+        if (impl_->dhead) {
+            cudaFree(impl_->dhead);
+            impl_->dhead = nullptr;
+        }
+        if (impl_->q4_head) {
+            cudaFree(impl_->q4_head);
+            impl_->q4_head = nullptr;
+        }
+        if (impl_->q4_act) {
+            cudaFree(impl_->q4_act);
+            impl_->q4_act = nullptr;
+        }
         err = "dflash2_poly: failed allocating draft logits buffer";
         return false;
     }
-    impl_->vram += logits_bytes;
+    added_vram += logits_bytes;
+    impl_->head_vram = added_vram;
+    impl_->vram += added_vram;
     impl_->head_w = active_head;
     impl_->head_type = head_type;
     impl_->n_dvocab = active_rows;

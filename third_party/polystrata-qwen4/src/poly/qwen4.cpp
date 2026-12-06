@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 
+#include "draft_head_q4.hpp"
 #include "fattn.hpp"
 #include "gguf_types.hpp"
 #include "mmq.hpp"
@@ -71,6 +72,14 @@ void Qwen4::begin_pass() {
     ple_extra_off_ = 0;
     out_hc_ = {};
     d_hc_head_ = {};
+    head2_ = nullptr;
+    head2_scratch_ = nullptr;
+    head2_rows_ = 0;
+    mtp_dvocab_ = nullptr;
+    mtp_head_q4_ = nullptr;
+    mtp_head_q4_act_ = nullptr;
+    mtp_head_sub_ = nullptr;
+    mtp_head_rows_ = 0;
     full_snaps_ = false;
     pass_ = 0;
 }
@@ -92,6 +101,18 @@ Qwen4::~Qwen4() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
 #endif
+    if (df2_ && df2_->rounds > 0) {
+        if (df2_->ms_gpu > 0.0) {
+            std::fprintf(stderr,
+                         "strata-poly: DFlash2 stats: %lld rounds, %.3f ms/round wall (%.3f ms/round gpu, %.1f ms ctx)\n",
+                         (long long) df2_->rounds, df2_->ms_draft / (double) df2_->rounds,
+                         df2_->ms_gpu / (double) df2_->rounds, df2_->ms_ctx);
+        } else {
+            std::fprintf(stderr,
+                         "strata-poly: DFlash2 stats: %lld rounds, %.3f ms/round wall (%.1f ms ctx)\n",
+                         (long long) df2_->rounds, df2_->ms_draft / (double) df2_->rounds, df2_->ms_ctx);
+        }
+    }
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
     basinkv_.reset();
@@ -388,6 +409,7 @@ void Qwen4::load_geometry() {
                          loop_cd_per_stream_ ? "per_stream" : "global");
         }
     }
+    validate_draft_head_options();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies, as Inkling 2's (kernel_tables_): the same tables reach the same buffers.  STRATA_QWEN4_KERNEL_TABLES=0
@@ -521,6 +543,62 @@ void Qwen4::load_layer(int il) {
     }
 }
 
+void Qwen4::validate_draft_head_options() {
+    draft_vocab_file_.clear();
+    draft_vocab_ids_.clear();
+    draft_head_q4_ = false;
+
+    const char* env_vf = std::getenv("STRATA_QWEN4_DRAFT_VOCAB_FILE");
+    draft_vocab_file_ = !opt_.draft_vocab_file.empty() ? opt_.draft_vocab_file : (env_vf && *env_vf ? env_vf : "");
+
+    bool env_q4_on = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (const char* env_q4 = std::getenv("STRATA_QWEN4_DRAFT_HEAD_Q4"); env_q4 && *env_q4) {
+        if (std::strcmp(env_q4, "1") == 0) env_q4_on = true;
+        else if (std::strcmp(env_q4, "0") == 0) env_q4_on = false;
+        else throw std::runtime_error(std::string("qwen4: STRATA_QWEN4_DRAFT_HEAD_Q4=") + env_q4 + " (expected 0 or 1)");
+    }
+#endif
+    draft_head_q4_ = opt_.draft_head_q4 || env_q4_on;
+
+    bool h2_on = false;
+#if !defined(STRATA_GPU_METAL)
+    if (const char* env_h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2"); env_h2 && env_h2[0] == '1') h2_on = true;
+#endif
+    const char* env_dv = std::getenv("STRATA_POLY_DF2_VOCAB");
+    const bool df2_vocab_env_on = (env_dv && *env_dv);
+
+    if (!draft_vocab_file_.empty() && opt_.draft_vocab >= 0)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with --draft-vocab");
+    if (!draft_vocab_file_.empty() && df2_vocab_env_on)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with STRATA_POLY_DF2_VOCAB");
+    if (draft_head_q4_ && h2_on)
+        throw std::runtime_error(
+            "qwen4: --draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1 cannot be combined with STRATA_QWEN4_DRAFT_HEAD2=1");
+    if (!draft_vocab_file_.empty() && h2_on)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with STRATA_QWEN4_DRAFT_HEAD2=1");
+    if ((!draft_vocab_file_.empty() || draft_head_q4_) && opt_.batch > 0 && opt_.batch_mtp)
+        throw std::runtime_error("qwen4: --draft-vocab-file and --draft-head-q4 cannot be combined with --batch-mtp");
+
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    if (draft_head_q4_)
+        throw std::runtime_error("qwen4: --draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1 is supported on CUDA and HIP only");
+    if (!draft_vocab_file_.empty() && (opt_.draft_model.empty() || dg_ != nullptr))
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE with MTP is supported on CUDA and HIP only "
+            "(use --dflash2 on Metal)");
+#endif
+
+    if (!draft_vocab_file_.empty()) {
+        std::string err;
+        if (!load_draft_vocab_file(draft_vocab_file_, n_vocab_, draft_vocab_ids_, err))
+            throw std::runtime_error("qwen4: " + err);
+    }
+}
+
 void Qwen4::load_drafter() {
     check_draft_block();
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
@@ -530,6 +608,58 @@ void Qwen4::load_drafter() {
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // Pass 1 only (output_.p is populated after dense_ allocation). Only build an MTP draft head when the embedded
+    // or standalone-GGUF MTP block is active (not when --no-draft, --window 1, or DFlash2 is active).
+    const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
+    if (mtp_active && output_.p && (draft_head_q4_ || !draft_vocab_ids_.empty())) {
+        const int64_t n_rows = !draft_vocab_ids_.empty() ? (int64_t) draft_vocab_ids_.size()
+                                                         : (int64_t) Engine::draft_rows();
+        const size_t orig_row_bytes =
+            (output_.type == kTypeF32)    ? ((size_t) n_embd_ * 4u)
+            : (output_.type == kTypeBF16) ? ((size_t) n_embd_ * 2u)
+                                          : kernels::native_mmvq_weight_bytes((int) output_.type, n_embd_, 1);
+        if (!draft_vocab_ids_.empty()) {
+            const size_t dv_bytes = draft_vocab_ids_.size() * sizeof(int32_t);
+            mtp_dvocab_ = (int32_t*) dmalloc(dv_bytes, "MTP curated draft vocab");
+            h2d(mtp_dvocab_, draft_vocab_ids_.data(), dv_bytes);
+        }
+        if (draft_head_q4_) {
+            if (!q4_draft_head_type_supported(output_.type))
+                throw std::runtime_error("qwen4: --draft-head-q4 does not support output.weight GGUF type " +
+                                         std::to_string(output_.type));
+            const int align = q4_draft_head_type_align(output_.type);
+            if ((n_embd_ % align) != 0)
+                throw std::runtime_error("qwen4: --draft-head-q4 requires n_embd divisible by " +
+                                         std::to_string(align));
+            const size_t q4_bytes = q4_draft_head_bytes(n_embd_, n_rows);
+            mtp_head_q4_ = dmalloc(q4_bytes, "MTP Q4_0 draft head");
+            mtp_head_q4_act_ = dmalloc(q4_draft_head_act_bytes(n_embd_, 1), "MTP Q4_0 draft head scratch");
+            q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_, st_);
+            ck(cudaStreamSynchronize(cs(st_)), "MTP Q4_0 draft head pack");
+            mtp_head_rows_ = (int) n_rows;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: MTP Q4_0 draft head (%d/%d rows%s, %.1f MiB vs %.1f MiB native; "
+                         "target output.weight untouched)\n",
+                         mtp_head_rows_, n_vocab_, mtp_dvocab_ ? ", curated vocab" : "",
+                         (double) q4_bytes / 1048576.0, (double) ((size_t) n_rows * orig_row_bytes) / 1048576.0);
+        } else {
+            if (output_.type != kTypeF32 && output_.type != kTypeBF16 &&
+                !kernels::native_mmvq_supported((int) output_.type))
+                throw std::runtime_error("qwen4: --draft-vocab-file unsupported output.weight GGUF type " +
+                                         std::to_string(output_.type));
+            const size_t sub_bytes = (size_t) n_rows * orig_row_bytes;
+            mtp_head_sub_ = dmalloc(sub_bytes, "MTP curated draft head");
+            q4_draft_head_gather_rows(output_.p, (int64_t) orig_row_bytes, mtp_dvocab_, n_rows, mtp_head_sub_, st_);
+            ck(cudaStreamSynchronize(cs(st_)), "MTP curated draft head gather");
+            mtp_head_rows_ = (int) n_rows;
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: MTP curated draft head (%d/%d rows, %.1f MiB; target output.weight untouched)\n",
+                         mtp_head_rows_, n_vocab_, (double) sub_bytes / 1048576.0);
+        }
+        return;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL)
     // STRATA_QWEN4_DRAFT_HEAD2=1 (opt-in): the block's guesses from a 2-bit copy of the whole output matrix
     // (pick_guess()), every token of the vocabulary where the head's own product takes the first 131,072
@@ -554,9 +684,17 @@ void Qwen4::load_drafter() {
 
 #if !defined(STRATA_GPU_METAL)
 bool Qwen4::pick_guess(Likeliest* out) {
-    if (!head2_) return false;
-    q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
-    return true;
+    if (head2_) {
+        q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
+        return true;
+    }
+#if !defined(STRATA_GPU_SYCL)
+    if (mtp_dvocab_) {
+        q4_likeliest_remap(logits_, mtp_head_rows_, mtp_dvocab_, out, st_);
+        return true;
+    }
+#endif
+    return false;
 }
 #endif
 
@@ -574,6 +712,7 @@ void Qwen4::load_block_drafter() {
     opts.target_n_embd = n_embd_;
     opts.target_n_vocab = n_vocab_;
     opts.quant = DFlash2Drafter::WeightQuant::kAuto;
+    opts.head_q4 = draft_head_q4_;
     if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && cb[0] == '1') opts.codebook_q4 = true;
 
     auto d = std::make_unique<DFlash2Drafter>();
@@ -599,17 +738,23 @@ void Qwen4::load_block_drafter() {
             err))
         throw std::runtime_error("failed to bind DFlash2 embeddings: " + err);
 
-    int64_t head_rows = n_vocab_;
-    if (const char* dv = std::getenv("STRATA_POLY_DF2_VOCAB"); dv && *dv) {
+    int64_t bind_rows = n_vocab_;
+    int64_t active_rows = n_vocab_;
+    if (!draft_vocab_ids_.empty()) {
+        bind_rows = n_vocab_;
+        active_rows = (int64_t) draft_vocab_ids_.size();
+    } else if (const char* dv = std::getenv("STRATA_POLY_DF2_VOCAB"); dv && *dv) {
         const int v = std::atoi(dv);
-        if (v > 0 && v < n_vocab_) head_rows = v;
+        if (v > 0 && v < n_vocab_) bind_rows = active_rows = v;
     } else if (opt_.draft_vocab > 0 && opt_.draft_vocab < n_vocab_) {
-        head_rows = opt_.draft_vocab;
+        bind_rows = active_rows = opt_.draft_vocab;
     } else if (opt_.draft_vocab < 0) {
-        head_rows = Engine::draft_rows();
+        bind_rows = active_rows = Engine::draft_rows();
     }
-    // Slice output_.p in-place to the first head_rows tokens (zero extra head VRAM).
-    if (!d->bind_head(output_.p, output_.type, head_rows, {}, err, output_.scale))
+    // Without draft_vocab_ids_ or draft_head_q4_, slices output_.p in-place (zero extra head VRAM).
+    // With draft_vocab_ids_ and/or draft_head_q4_, gathers/packs selected rows into a separate draft head while
+    // leaving target output_.p 100% untouched.
+    if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale))
         throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
 
     opt_.window = std::min(opt_.window, d->block_size());
@@ -640,10 +785,11 @@ void Qwen4::load_block_drafter() {
     df2_ring_dirty_ = false;
 
     std::fprintf(stderr,
-                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head_vocab=%lld/%d, "
-                 "causal=%d, %.1f MiB VRAM, capture=%.1f ms)\n",
+                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head=%s, "
+                 "head_vocab=%lld/%d%s, causal=%d, %.1f MiB VRAM, capture=%.1f ms)\n",
                  d->weight_quant_name(), d->config().num_layers, d->block_size(), d->n_taps(),
-                 (long long) head_rows, n_vocab_, d->is_causal() ? 1 : 0,
+                 draft_head_q4_ ? "q4_0" : "native", (long long) active_rows, n_vocab_,
+                 !draft_vocab_ids_.empty() ? " (file)" : "", d->is_causal() ? 1 : 0,
                  (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     df2_ = std::move(d);
 #if !defined(STRATA_GPU_METAL)
@@ -3354,6 +3500,21 @@ void Qwen4::draft_step(int32_t token, int i) {
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
     if (head2_) return;   // pick_guess() scores the rows from xn_
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (mtp_head_q4_) {
+        q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, logits_, n_embd_, mtp_head_rows_, 1, output_.scale, st_);
+        finish_logits(logits_, 1);
+        return;
+    }
+    if (mtp_head_sub_) {
+        Dev head = output_;
+        head.p = mtp_head_sub_;
+        head.n_out = mtp_head_rows_;
+        lin(head, xn_, logits_, 1, xq_);
+        finish_logits(logits_, 1);
+        return;
+    }
+#endif
     Dev head = output_;
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);

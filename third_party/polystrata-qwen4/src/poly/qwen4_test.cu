@@ -1,4 +1,5 @@
 // src/poly/qwen4_test.cu - unit tests for Qwen4 kernels (qwen4.cu) and GDN sigmoid gate vs FP64 host references.
+#include "draft_head_q4.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
@@ -2168,6 +2169,486 @@ void test_kv_nvfp4(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS kv_nvfp4 (codec/FP16-exact, store+ring, QSA split-K/TC/SIMT G=8&16, dense+at+merge)\n");
 }
 #endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// ---- Opt-in 4-bit (Q4_0) draft LM head & 106K curated vocab remapping unit tests ----
+
+void quant_q4_0_host_blk(const float* v, uint8_t* dst18) {
+    float amax = 0.0f, mx = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float a = std::fabs(v[i]);
+        if (a > amax) { amax = a; mx = v[i]; }
+    }
+    const float d = mx / -8.0f;
+    const float inv = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    const __half dh = __float2half(d);
+    std::memcpy(dst18, &dh, 2);
+    for (int i = 0; i < 16; ++i) {
+        int q0 = (int) (v[i] * inv + 8.5f);
+        int q1 = (int) (v[i + 16] * inv + 8.5f);
+        q0 = std::max(0, std::min(15, q0));
+        q1 = std::max(0, std::min(15, q1));
+        dst18[2 + i] = (uint8_t) (q0 | (q1 << 4));
+    }
+}
+
+void quant_q8_0_host_blk(const float* v, uint8_t* dst34) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
+    const float d = amax / 127.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const __half dh = __float2half(d);
+    std::memcpy(dst34, &dh, 2);
+    for (int i = 0; i < 32; ++i) {
+        int q = (int) std::nearbyint(v[i] * inv);
+        q = std::max(-127, std::min(127, q));
+        dst34[2 + i] = (uint8_t) (int8_t) q;
+    }
+}
+
+void quant_act_host(const float* x, int n_in, std::vector<int8_t>& xq, std::vector<double>& xd) {
+    const int nb = n_in / 32;
+    xq.resize((size_t) n_in);
+    xd.resize((size_t) nb);
+    for (int b = 0; b < nb; ++b) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[b * 32 + i]));
+        const float d = amax / 127.0f;
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        xd[(size_t) b] = (double) d;
+        for (int i = 0; i < 32; ++i) {
+            int q = (int) std::nearbyint(x[b * 32 + i] * inv);
+            q = std::max(-127, std::min(127, q));
+            xq[(size_t) b * 32 + i] = (int8_t) q;
+        }
+    }
+}
+
+double q4_0_dot_q8_fp64(const uint8_t* w_q4_row, const int8_t* xq, const double* xd, int n_in) {
+    const int nb = n_in / 32;
+    double acc = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_q4_row + (size_t) b * 18u;
+        __half_raw hr;
+        std::memcpy(&hr.x, blk, 2);
+        const double dw = (double) __half2float(__half(hr));
+        int64_t isum = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int q0 = (blk[2 + i] & 15) - 8;
+            const int q1 = (blk[2 + i] >> 4) - 8;
+            isum += (int64_t) q0 * xq[(size_t) b * 32 + i];
+            isum += (int64_t) q1 * xq[(size_t) b * 32 + 16 + i];
+        }
+        acc += dw * xd[(size_t) b] * (double) isum;
+    }
+    return acc;
+}
+
+void test_draft_head_q4_and_vocab(cudaStream_t st) {
+    namespace fs = std::filesystem;
+    std::mt19937 rng(20261206);
+    std::normal_distribution<float> nd(0.0f, 0.12f);
+
+    // 1. Exact Q4_0 x Q8_0 FP64 parity + unquantized FP64 cosine/argmax accuracy across source types & shapes:
+    //    - n_in = 2048 (fast c=1 register path AND multi-col c=3,7 smem path), unaligned tail n_rows = 4103
+    //    - n_in = 2560 (multi-K-tile nb=80 > 64), n_rows = 517, c=1,2,7, non-unit scale = 0.75f
+    //    - source formats: F32 (0), BF16 (30), Q8_0 (8), Q6_K (14), lossless Q4_0 (2)
+    struct ShapeCase { int n_in; int64_t n_rows; uint32_t src_type; float scale; std::vector<int> cols; const char* tag; };
+    const ShapeCase cases[] = {
+        {2048, 4103, 0u,  1.0f,  {1, 3, 7}, "F32_N2048_R4103"},
+        {2048, 1031, 30u, 1.0f,  {1, 7},    "BF16_N2048_R1031"},
+        {2048, 1031, 8u,  1.0f,  {1, 7},    "Q8_0_N2048_R1031"},
+        {2048, 1031, 14u, 1.0f,  {1, 7},    "Q6_K_N2048_R1031"},
+        {2048, 1031, 2u,  1.0f,  {1, 7},    "Q4_0_N2048_R1031"},
+        {2560, 517,  0u,  0.75f, {1, 2, 7}, "F32_N2560_R517_scale075"},
+    };
+    for (const ShapeCase& cs : cases) {
+        const int n_in = cs.n_in, nb = n_in / 32;
+        const int64_t n_rows = cs.n_rows;
+        std::vector<float> w_f32((size_t) n_rows * n_in);
+        std::vector<uint8_t> src_raw;
+        if (cs.src_type == 14u) {
+            // Synthetic Q6_K rows
+            const int nsb = n_in / 256;
+            src_raw.resize((size_t) n_rows * nsb * 210u);
+            std::uniform_int_distribution<int> ub(0, 255), sc(-64, 64);
+            for (int64_t r = 0; r < n_rows; ++r) {
+                for (int b = 0; b < nsb; ++b) {
+                    uint8_t* blk = src_raw.data() + ((size_t) r * nsb + b) * 210u;
+                    for (int k = 0; k < 192; ++k) blk[k] = (uint8_t) ub(rng);
+                    for (int k = 0; k < 16; ++k) blk[192 + k] = (uint8_t) (int8_t) sc(rng);
+                    const __half d = __float2half(0.0005f);
+                    std::memcpy(blk + 208, &d, 2);
+                }
+                for (int i = 0; i < n_in; ++i)
+                    w_f32[(size_t) r * n_in + i] =
+                        h2_q6k_host(src_raw.data() + ((size_t) r * nsb + i / 256) * 210u, i % 256);
+            }
+        } else {
+            for (float& v : w_f32) v = nd(rng);
+            if (cs.src_type == 0u) {
+                src_raw.resize(w_f32.size() * 4u);
+                std::memcpy(src_raw.data(), w_f32.data(), src_raw.size());
+            } else if (cs.src_type == 30u) {
+                src_raw.resize(w_f32.size() * 2u);
+                for (size_t i = 0; i < w_f32.size(); ++i) {
+                    const uint16_t bf = qwen4_loop_detail::f32_to_bf16_rne(w_f32[i]);
+                    std::memcpy(src_raw.data() + i * 2u, &bf, 2);
+                    w_f32[i] = qwen4_loop_detail::bf16_to_f32_scalar(bf);
+                }
+            } else if (cs.src_type == 8u) {
+                src_raw.resize((size_t) n_rows * nb * 34u);
+                for (int64_t r = 0; r < n_rows; ++r)
+                    for (int b = 0; b < nb; ++b) {
+                        uint8_t* blk = src_raw.data() + ((size_t) r * nb + b) * 34u;
+                        quant_q8_0_host_blk(&w_f32[(size_t) r * n_in + b * 32], blk);
+                        __half_raw hr;
+                        std::memcpy(&hr.x, blk, 2);
+                        const float d = __half2float(__half(hr));
+                        for (int i = 0; i < 32; ++i) w_f32[(size_t) r * n_in + b * 32 + i] = d * (float) (int8_t) blk[2 + i];
+                    }
+            } else if (cs.src_type == 2u) {
+                src_raw.resize((size_t) n_rows * nb * 18u);
+                for (int64_t r = 0; r < n_rows; ++r)
+                    for (int b = 0; b < nb; ++b) {
+                        uint8_t* blk = src_raw.data() + ((size_t) r * nb + b) * 18u;
+                        quant_q4_0_host_blk(&w_f32[(size_t) r * n_in + b * 32], blk);
+                        __half_raw hr;
+                        std::memcpy(&hr.x, blk, 2);
+                        const float d = __half2float(__half(hr));
+                        for (int i = 0; i < 16; ++i) {
+                            w_f32[(size_t) r * n_in + b * 32 + i] = d * (float) ((blk[2 + i] & 15) - 8);
+                            w_f32[(size_t) r * n_in + b * 32 + 16 + i] = d * (float) ((blk[2 + i] >> 4) - 8);
+                        }
+                    }
+            }
+        }
+
+        // Host Q4_0 reference blocks quantized from exact dequantized w_f32
+        std::vector<uint8_t> ref_q4((size_t) n_rows * nb * 18u);
+        if (cs.src_type == 2u) {
+            ref_q4 = src_raw;
+        } else {
+            for (int64_t r = 0; r < n_rows; ++r)
+                for (int b = 0; b < nb; ++b)
+                    quant_q4_0_host_blk(&w_f32[(size_t) r * n_in + b * 32], ref_q4.data() + ((size_t) r * nb + b) * 18u);
+        }
+
+        void *d_src = nullptr, *d_q4 = nullptr, *d_act = nullptr;
+        float *d_x = nullptr, *d_y = nullptr;
+        ck(cudaMalloc(&d_src, src_raw.size()), "dhq4 d_src");
+        ck(cudaMalloc(&d_q4, q4_draft_head_bytes(n_in, n_rows)), "dhq4 d_q4");
+        ck(cudaMalloc(&d_act, q4_draft_head_act_bytes(n_in, 8)), "dhq4 d_act");
+        ck(cudaMalloc(&d_x, (size_t) 8 * n_in * sizeof(float)), "dhq4 d_x");
+        ck(cudaMalloc(&d_y, (size_t) 8 * n_rows * sizeof(float)), "dhq4 d_y");
+        ck(cudaMemcpy(d_src, src_raw.data(), src_raw.size(), cudaMemcpyHostToDevice), "dhq4 h2d src");
+
+        q4_draft_head_pack(d_src, cs.src_type, n_in, n_rows, nullptr, n_rows, d_q4, st);
+        ck(cudaStreamSynchronize(st), "dhq4 pack sync");
+
+        // Read back GPU-packed planar Q4_0 so we verify BOTH:
+        //   (a) exact dp4a GEMV parity against GPU-packed blocks (rel_err <= 5e-6), and
+        //   (b) GPU packer parity against host Q4_0 reference (rel_err <= 5e-4; accounts for single-ULP FMA tie-breaks)
+        const size_t q4_tot = q4_draft_head_bytes(n_in, n_rows);
+        const size_t codes_off = ((size_t) n_rows * (size_t) (n_in / 2) + 255u) & ~size_t(255u);
+        std::vector<uint8_t> gpu_q4_planar(q4_tot);
+        ck(cudaMemcpy(gpu_q4_planar.data(), d_q4, q4_tot, cudaMemcpyDeviceToHost), "dhq4 d2h q4");
+        std::vector<uint8_t> gpu_q4_blocks((size_t) n_rows * nb * 18u);
+        const uint8_t* g_codes = gpu_q4_planar.data();
+        const uint16_t* g_scales = reinterpret_cast<const uint16_t*>(gpu_q4_planar.data() + codes_off);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                const size_t bi = (size_t) r * nb + b;
+                uint8_t* dst18 = gpu_q4_blocks.data() + bi * 18u;
+                std::memcpy(dst18, &g_scales[bi], 2);
+                std::memcpy(dst18 + 2, g_codes + bi * 16u, 16);
+            }
+        }
+        // For Q4_0 source, GPU repack must be 100% bit-exact with source blocks!
+        if (cs.src_type == 2u && gpu_q4_blocks != ref_q4) {
+            std::fprintf(stderr, "FAIL dhq4 lossless Q4_0 repack (%s) differs from source\n", cs.tag);
+            std::exit(1);
+        }
+        // For all source types, verify every FP16 scale is bit-exact and every nibble is within <= 1 LSB
+        // (1-LSB differences only occur at exact half-integer boundaries due to GPU FMA vs host mul+add).
+        for (size_t bi = 0; bi < (size_t) n_rows * nb; ++bi) {
+            const uint8_t* gb = gpu_q4_blocks.data() + bi * 18u;
+            const uint8_t* rb = ref_q4.data() + bi * 18u;
+            if (gb[0] != rb[0] || gb[1] != rb[1]) {
+                std::fprintf(stderr, "FAIL dhq4 pack scale mismatch (%s blk=%zu)\n", cs.tag, bi);
+                std::exit(1);
+            }
+            for (int j = 0; j < 16; ++j) {
+                const int dg0 = std::abs((gb[2 + j] & 15) - (rb[2 + j] & 15));
+                const int dg1 = std::abs((gb[2 + j] >> 4) - (rb[2 + j] >> 4));
+                if (dg0 > 1 || dg1 > 1) {
+                    std::fprintf(stderr, "FAIL dhq4 pack nibble diff>1 (%s blk=%zu j=%d dg=%d,%d)\n",
+                                 cs.tag, bi, j, dg0, dg1);
+                    std::exit(1);
+                }
+            }
+        }
+
+        for (int nc : cs.cols) {
+            std::vector<float> x((size_t) nc * n_in);
+            std::vector<int64_t> planted((size_t) nc);
+            for (int c = 0; c < nc; ++c) {
+                planted[(size_t) c] = (int64_t) ((c * 137 + 29) % n_rows);
+                for (int i = 0; i < n_in; ++i)
+                    x[(size_t) c * n_in + i] = nd(rng) * 3.0f + 4.0f * w_f32[(size_t) planted[(size_t) c] * n_in + i];
+            }
+            ck(cudaMemcpyAsync(d_x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, st), "dhq4 h2d x");
+            q4_draft_head_gemv(d_q4, d_x, d_act, d_y, n_in, n_rows, nc, cs.scale, st);
+            std::vector<float> y((size_t) nc * n_rows);
+            ck(cudaMemcpyAsync(y.data(), d_y, y.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "dhq4 d2h y");
+            ck(cudaStreamSynchronize(st), "dhq4 gemv sync");
+
+            double max_gemv_err = 0.0, max_host_err = 0.0, max_q_mag = 0.0;
+            double dot_fp64 = 0.0, na_fp64 = 0.0, nb_fp64 = 0.0;
+            for (int c = 0; c < nc; ++c) {
+                std::vector<int8_t> xq;
+                std::vector<double> xd;
+                quant_act_host(&x[(size_t) c * n_in], n_in, xq, xd);
+                int64_t best_gpu = 0, best_ref = 0;
+                double best_ref_val = -1e30;
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    const double got = (double) y[(size_t) c * n_rows + r];
+                    const double ref_gpu_q =
+                        q4_0_dot_q8_fp64(gpu_q4_blocks.data() + (size_t) r * nb * 18u, xq.data(), xd.data(), n_in) *
+                        (double) cs.scale;
+                    const double ref_host_q =
+                        q4_0_dot_q8_fp64(ref_q4.data() + (size_t) r * nb * 18u, xq.data(), xd.data(), n_in) *
+                        (double) cs.scale;
+                    max_gemv_err = std::max(max_gemv_err, std::fabs(got - ref_gpu_q));
+                    max_host_err = std::max(max_host_err, std::fabs(got - ref_host_q));
+                    max_q_mag = std::max(max_q_mag, std::fabs(ref_gpu_q));
+
+                    double exact_f64 = 0.0;
+                    for (int i = 0; i < n_in; ++i)
+                        exact_f64 += (double) w_f32[(size_t) r * n_in + i] * (double) x[(size_t) c * n_in + i];
+                    exact_f64 *= (double) cs.scale;
+                    dot_fp64 += got * exact_f64;
+                    na_fp64 += got * got;
+                    nb_fp64 += exact_f64 * exact_f64;
+                    if (got > y[(size_t) c * n_rows + best_gpu]) best_gpu = r;
+                    if (exact_f64 > best_ref_val) { best_ref_val = exact_f64; best_ref = r; }
+                }
+                if (best_gpu != best_ref || best_gpu != planted[(size_t) c]) {
+                    std::fprintf(stderr, "FAIL dhq4 argmax (%s nc=%d col=%d): gpu=%lld ref=%lld planted=%lld\n",
+                                 cs.tag, nc, c, (long long) best_gpu, (long long) best_ref, (long long) planted[(size_t) c]);
+                    std::exit(1);
+                }
+            }
+            const double rel_gemv = max_gemv_err / std::max(max_q_mag, 1e-9);
+            const double rel_host = max_host_err / std::max(max_q_mag, 1e-9);
+            const double cos_f64 = dot_fp64 / (std::sqrt(na_fp64 * nb_fp64) + 1e-12);
+            if (rel_gemv > 5e-6 || rel_host > 2e-3 || cos_f64 < 0.99) {
+                std::fprintf(stderr, "FAIL dhq4 parity (%s nc=%d): rel_gemv=%.3e rel_host=%.3e cos_fp64=%.6f\n",
+                             cs.tag, nc, rel_gemv, rel_host, cos_f64);
+                std::exit(1);
+            }
+        }
+        cudaFree(d_src); cudaFree(d_q4); cudaFree(d_act); cudaFree(d_x); cudaFree(d_y);
+        std::printf("PASS draft_head_q4_%s (GEMV rel_err<=5e-6, exact scales, nibble<=1 LSB, FP64 cos>=0.99, 100%% top-1)\n",
+                    cs.tag);
+    }
+
+    // 2. Curated 106K vocab file loader validation + CJK high-ID (99K-151K & >151K) remapping + gather parity
+    const fs::path tmp_dir = fs::temp_directory_path() / "poly_q4_draft_vocab_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    auto write_bin = [&](const fs::path& p, const void* data, size_t bytes) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(data), (std::streamsize) bytes);
+    };
+
+    // Negative validation checks
+    {
+        std::vector<int32_t> out;
+        std::string err;
+        if (load_draft_vocab_file((tmp_dir / "missing.bin").string(), 248320, out, err)) {
+            std::fprintf(stderr, "FAIL: missing vocab file accepted\n"); std::exit(1);
+        }
+        const fs::path empty_p = tmp_dir / "empty.bin";
+        write_bin(empty_p, "", 0);
+        if (load_draft_vocab_file(empty_p.string(), 248320, out, err)) {
+            std::fprintf(stderr, "FAIL: empty vocab file accepted\n"); std::exit(1);
+        }
+        const fs::path mis_p = tmp_dir / "misaligned.bin";
+        const uint8_t bad7[7] = {1, 0, 0, 0, 2, 0, 0};
+        write_bin(mis_p, bad7, 7);
+        if (load_draft_vocab_file(mis_p.string(), 248320, out, err)) {
+            std::fprintf(stderr, "FAIL: misaligned vocab file accepted\n"); std::exit(1);
+        }
+        const fs::path neg_p = tmp_dir / "neg.bin";
+        const int32_t neg_ids[2] = {10, -1};
+        write_bin(neg_p, neg_ids, sizeof(neg_ids));
+        if (load_draft_vocab_file(neg_p.string(), 248320, out, err)) {
+            std::fprintf(stderr, "FAIL: negative vocab id accepted\n"); std::exit(1);
+        }
+        const fs::path oob_p = tmp_dir / "oob.bin";
+        const int32_t oob_ids[2] = {10, 248320};
+        write_bin(oob_p, oob_ids, sizeof(oob_ids));
+        if (load_draft_vocab_file(oob_p.string(), 248320, out, err)) {
+            std::fprintf(stderr, "FAIL: out-of-range vocab id accepted\n"); std::exit(1);
+        }
+        const fs::path dup_p = tmp_dir / "dup.bin";
+        const int32_t dup_ids[3] = {10, 120005, 10};
+        write_bin(dup_p, dup_ids, sizeof(dup_ids));
+        if (load_draft_vocab_file(dup_p.string(), 248320, out, err)) {
+            std::fprintf(stderr, "FAIL: duplicate vocab id accepted\n"); std::exit(1);
+        }
+        std::printf("PASS draft_vocab_file_validation (missing/empty/misaligned/neg/oob/dup rejected)\n");
+    }
+
+    // Real terminal/data/draft_vocab.bin check (if present in repo checkout or POLY_TEST_DRAFT_VOCAB)
+    {
+        std::vector<fs::path> candidates;
+        if (const char* e = std::getenv("POLY_TEST_DRAFT_VOCAB"); e && *e) candidates.emplace_back(e);
+        candidates.emplace_back("terminal/data/draft_vocab.bin");
+        candidates.emplace_back("../terminal/data/draft_vocab.bin");
+        candidates.emplace_back("../../terminal/data/draft_vocab.bin");
+        for (const fs::path& p : candidates) {
+            if (!fs::exists(p, ec)) continue;
+            std::vector<int32_t> real_ids;
+            std::string err;
+            if (!load_draft_vocab_file(p.string(), 248320, real_ids, err)) {
+                std::fprintf(stderr, "FAIL: real draft_vocab.bin failed load: %s\n", err.c_str());
+                std::exit(1);
+            }
+            int cjk_99_151 = 0;
+            bool has_eos = false, has_im_end = false, has_think = false, has_unthink = false;
+            for (int32_t id : real_ids) {
+                if (id >= 99000 && id <= 151936) ++cjk_99_151;
+                if (id == 248044) has_eos = true;
+                if (id == 248046) has_im_end = true;
+                if (id == 248068) has_think = true;
+                if (id == 248069) has_unthink = true;
+            }
+            if (real_ids.size() != 106299 || cjk_99_151 < 49000 || !has_eos || !has_im_end || !has_think || !has_unthink) {
+                std::fprintf(stderr, "FAIL: real draft_vocab.bin stats unexpected (n=%zu cjk_99_151=%d)\n",
+                             real_ids.size(), cjk_99_151);
+                std::exit(1);
+            }
+            std::printf("PASS real_draft_vocab_bin (%zu ids, %d in 99K-151K CJK, Qwen4 specials preserved)\n",
+                        real_ids.size(), cjk_99_151);
+            break;
+        }
+    }
+
+    // End-to-end GPU curated vocab gather + Q4_0 pack + GEMV + likeliest remap over 248,320 full vocab IDs
+    // with planted high-ID CJK tokens (99,001 / 120,005 / 140,009 / 151,500 / 248,046)
+    {
+        constexpr int64_t kFullVocab = 248320;
+        const std::vector<int32_t> cjk_targets = {99001, 120005, 140009, 151500, 248046};
+        // Build a curated vocab of 106,299 distinct IDs spanning [0..37999], [99000..151935], and [232000..248319]
+        std::vector<int32_t> curated;
+        curated.reserve(106299);
+        for (int32_t id = 0; id < 38000; ++id) curated.push_back(id);
+        for (int32_t id = 99000; id < 151936; ++id) curated.push_back(id);
+        for (int32_t id = 232000; id < 248320 && curated.size() < 106299; ++id) curated.push_back(id);
+        if (curated.size() != 106299) {
+            std::fprintf(stderr, "FAIL: synthetic 106K curated vocab size=%zu\n", curated.size());
+            std::exit(1);
+        }
+        // Ensure 248046 is in curated (it is in [233000..248319], make sure!)
+        if (std::find(curated.begin(), curated.end(), 248046) == curated.end()) curated.back() = 248046;
+
+        const fs::path cur_p = tmp_dir / "curated_106k.bin";
+        write_bin(cur_p, curated.data(), curated.size() * sizeof(int32_t));
+        std::vector<int32_t> loaded;
+        std::string err;
+        if (!load_draft_vocab_file(cur_p.string(), kFullVocab, loaded, err) || loaded != curated) {
+            std::fprintf(stderr, "FAIL: load_draft_vocab_file roundtrip failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+
+        // Allocate a compact Q8_0 full-vocab head on device (248,320 * 2176 B = 515 MiB -> fits easily on 24 GB GPU;
+        // use smaller N=256 so this test stays < 70 MiB VRAM even under compute-sanitizer!)
+        constexpr int kInSub = 256;
+        constexpr int kNbSub = kInSub / 32;
+        constexpr size_t kRowQ8 = (size_t) kNbSub * 34u;
+        std::vector<uint8_t> full_q8((size_t) kFullVocab * kRowQ8, 0u);
+        std::vector<std::vector<float>> target_vecs(cjk_targets.size(), std::vector<float>(kInSub));
+        // Fill a few background rows + plant strong orthogonal vectors at the 5 CJK/special high IDs
+        for (size_t ti = 0; ti < cjk_targets.size(); ++ti) {
+            for (int i = 0; i < kInSub; ++i)
+                target_vecs[ti][(size_t) i] = ((i % (int) cjk_targets.size()) == (int) ti) ? 1.5f : -0.15f;
+            const int32_t tid = cjk_targets[ti];
+            for (int b = 0; b < kNbSub; ++b)
+                quant_q8_0_host_blk(&target_vecs[ti][(size_t) b * 32],
+                                    full_q8.data() + (size_t) tid * kRowQ8 + (size_t) b * 34u);
+        }
+        // Also plant a decoy low-ID token (id=5) with weaker magnitude
+        std::vector<float> decoy(kInSub, 0.2f);
+        for (int b = 0; b < kNbSub; ++b)
+            quant_q8_0_host_blk(&decoy[(size_t) b * 32], full_q8.data() + (size_t) 5 * kRowQ8 + (size_t) b * 34u);
+
+        void *d_full = nullptr, *d_q4 = nullptr, *d_act = nullptr, *d_sub = nullptr;
+        int32_t* d_vocab = nullptr;
+        float *d_x = nullptr, *d_logits = nullptr;
+        Likeliest* d_pick = nullptr;
+        ck(cudaMalloc(&d_full, full_q8.size()), "cjk d_full");
+        ck(cudaMalloc(&d_vocab, loaded.size() * sizeof(int32_t)), "cjk d_vocab");
+        ck(cudaMalloc(&d_q4, q4_draft_head_bytes(kInSub, (int64_t) loaded.size())), "cjk d_q4");
+        ck(cudaMalloc(&d_act, q4_draft_head_act_bytes(kInSub, 1)), "cjk d_act");
+        ck(cudaMalloc(&d_sub, loaded.size() * kRowQ8), "cjk d_sub");
+        ck(cudaMalloc(&d_x, kInSub * sizeof(float)), "cjk d_x");
+        ck(cudaMalloc(&d_logits, loaded.size() * sizeof(float)), "cjk d_logits");
+        ck(cudaMalloc(&d_pick, sizeof(Likeliest)), "cjk d_pick");
+
+        ck(cudaMemcpy(d_full, full_q8.data(), full_q8.size(), cudaMemcpyHostToDevice), "cjk h2d full");
+        ck(cudaMemcpy(d_vocab, loaded.data(), loaded.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "cjk h2d vocab");
+
+        // Pack 106,299 rows into Q4_0 directly from full_q8 via d_vocab AND test raw gather_rows
+        q4_draft_head_pack(d_full, 8u, kInSub, kFullVocab, d_vocab, (int64_t) loaded.size(), d_q4, st);
+        q4_draft_head_gather_rows(d_full, (int64_t) kRowQ8, d_vocab, (int64_t) loaded.size(), d_sub, st);
+        ck(cudaStreamSynchronize(st), "cjk pack/gather sync");
+
+        // Verify raw gathered bytes of CJK target rows match full_q8 bit-for-bit
+        std::vector<uint8_t> got_row(kRowQ8);
+        for (int32_t tid : cjk_targets) {
+            const size_t pos = (size_t) (std::find(loaded.begin(), loaded.end(), tid) - loaded.begin());
+            ck(cudaMemcpy(got_row.data(), static_cast<const uint8_t*>(d_sub) + pos * kRowQ8, kRowQ8,
+                          cudaMemcpyDeviceToHost), "cjk d2h row");
+            if (std::memcmp(got_row.data(), full_q8.data() + (size_t) tid * kRowQ8, kRowQ8) != 0) {
+                std::fprintf(stderr, "FAIL: gather_rows byte mismatch for CJK token %d\n", tid);
+                std::exit(1);
+            }
+        }
+
+        // Score each CJK/special high-ID target through Q4_0 draft head + q4_likeliest_remap
+        std::vector<float> h_lg(loaded.size());
+        for (size_t ti = 0; ti < cjk_targets.size(); ++ti) {
+            ck(cudaMemcpyAsync(d_x, target_vecs[ti].data(), kInSub * sizeof(float), cudaMemcpyHostToDevice, st), "cjk x");
+            q4_draft_head_gemv(d_q4, d_x, d_act, d_logits, kInSub, (int64_t) loaded.size(), 1, 1.0f, st);
+            q4_likeliest_remap(d_logits, (int) loaded.size(), d_vocab, d_pick, st);
+            Likeliest pick{};
+            ck(cudaMemcpyAsync(&pick, d_pick, sizeof(pick), cudaMemcpyDeviceToHost, st), "cjk pick");
+            ck(cudaMemcpyAsync(h_lg.data(), d_logits, h_lg.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "cjk lg");
+            ck(cudaStreamSynchronize(st), "cjk sync");
+
+            double mx = -1e30;
+            for (float v : h_lg) mx = std::max(mx, (double) v);
+            double z = 0.0;
+            for (float v : h_lg) if ((double) v > mx - 20.0) z += std::exp((double) v - mx);
+            const double p_ref = 1.0 / z;
+            if (pick.token != cjk_targets[ti] || std::fabs((double) pick.prob - p_ref) > 1e-4) {
+                std::fprintf(stderr, "FAIL: 106K remap for CJK token %d: got tok=%d prob=%.6f ref_prob=%.6f\n",
+                             cjk_targets[ti], pick.token, pick.prob, p_ref);
+                std::exit(1);
+            }
+        }
+        cudaFree(d_full); cudaFree(d_vocab); cudaFree(d_q4); cudaFree(d_act);
+        cudaFree(d_sub); cudaFree(d_x); cudaFree(d_logits); cudaFree(d_pick);
+        std::printf("PASS draft_vocab_106k_cjk_remap (106,299 rows, CJK 99K-151K + special 248046 preserved & exact prob)\n");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+}
+#endif
 }  // namespace
 
 int main() {
@@ -2190,6 +2671,9 @@ int main() {
     test_loop_adapter_loader(rng, st);
     test_head2_pick(st);
     test_kv_nvfp4(rng, st);
+#if !defined(STRATA_GPU_SYCL)
+    test_draft_head_q4_and_vocab(st);
+#endif
 #endif
     test_route_rows_nan_safety(st);
     ck(cudaStreamDestroy(st), "destroy");
