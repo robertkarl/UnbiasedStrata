@@ -12,6 +12,7 @@
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "strata/ngram/ple_reader.hpp"
@@ -181,6 +182,8 @@ private:
         uint16_t* v_scales = nullptr;
         block_q4_0* k_q4 = nullptr;
         block_q4_0* v_q4 = nullptr;
+        uint8_t*    k_nvfp4 = nullptr;
+        uint8_t*    v_nvfp4 = nullptr;
 
         // --kv-resident pinned host copies
         uint16_t*   h_keys = nullptr;
@@ -191,6 +194,8 @@ private:
         uint16_t*   h_v_scales = nullptr;
         block_q4_0* h_k_q4 = nullptr;
         block_q4_0* h_v_q4 = nullptr;
+        uint8_t*    h_k_nvfp4 = nullptr;
+        uint8_t*    h_v_nvfp4 = nullptr;
         int next_attn_slot = -1;
         int basin_layer = -1;
     };
@@ -224,9 +229,13 @@ private:
         uint16_t*   v_scales = nullptr;
         block_q4_0* k_q4 = nullptr;
         block_q4_0* v_q4 = nullptr;
+        uint8_t*    k_nvfp4 = nullptr;
+        uint8_t*    v_nvfp4 = nullptr;
     };
 
     bool basinkv_on() const { return opt_.basinkv; }
+    bool nvfp4_kv() const { return opt_.kv_format == KvFmt::kNvfp4; }
+    size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
     int kv_ring() const { return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0; }
     int kv_stage_rows() const {
         const int r = kv_ring();

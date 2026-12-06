@@ -1,5 +1,6 @@
 // src/poly/qwen4_test.cu - unit tests for Qwen4 kernels (qwen4.cu) and GDN sigmoid gate vs FP64 host references.
 #include "qwen4_kernels.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -1797,6 +1798,376 @@ void test_head2_pick(cudaStream_t st) {
     std::printf("PASS head2_pick (%d of %d the exact best; probabilities within 0.05 leaning, 0.25 random)\n", exact,
                 trials);
 }
+
+#if !defined(STRATA_GPU_METAL)
+uint8_t ref_f32_to_ue4m3_fp64(float x) {
+    if (!(x > 0.0f) || !std::isfinite(x)) return 0u;
+    if (x >= 448.0f) return 0x7Eu;
+    int best = 0;
+    double best_d = std::fabs((double) x);
+    for (int c = 1; c < 0x7F; ++c) {
+        const double v = (double) kv_nvfp4_ue4m3_to_f32((uint8_t) c);
+        const double d = std::fabs((double) x - v);
+        if (d < best_d || (d == best_d && (c & 1) == 0)) {
+            best_d = d;
+            best = c;
+        }
+    }
+    return (uint8_t) best;
+}
+
+void test_kv_nvfp4(std::mt19937& rng, cudaStream_t st) {
+    // [1/6] Exhaustive CPU codec + IEEE FP16 exactness vs FP64
+    for (int c = 0; c < 0x7F; ++c) {
+        const float v = kv_nvfp4_ue4m3_to_f32((uint8_t) c);
+        if (kv_nvfp4_f32_to_ue4m3(v) != (uint8_t) c) {
+            std::fprintf(stderr, "FAIL kv_nvfp4: UE4M3 round-trip mismatch at %d\n", c);
+            std::exit(1);
+        }
+        if (c + 1 < 0x7F) {
+            const float v1 = kv_nvfp4_ue4m3_to_f32((uint8_t) (c + 1));
+            const float mid = 0.5f * (v + v1);
+            const float tests[3] = {mid, std::nextafterf(mid, 0.0f), std::nextafterf(mid, 1000.0f)};
+            for (float tv : tests) {
+                if (kv_nvfp4_f32_to_ue4m3(tv) != ref_f32_to_ue4m3_fp64(tv)) {
+                    std::fprintf(stderr, "FAIL kv_nvfp4: UE4M3 midpoint mismatch at c=%d tv=%g\n", c, tv);
+                    std::exit(1);
+                }
+            }
+        }
+        for (int q = 0; q < 16; ++q) {
+            const double p64 = (double) kv_nvfp4_e2m1_to_f32((uint8_t) q) * (double) v;
+            const __half h = __float2half_rn((float) p64);
+            const double p16 = (double) __half2float(h);
+            if (p64 != p16) {
+                std::fprintf(stderr, "FAIL kv_nvfp4: E2M1*UE4M3 not exact in FP16 at c=%d q=%d (%.10g vs %.10g)\n",
+                             c, q, p64, p16);
+                std::exit(1);
+            }
+        }
+    }
+    struct E2Case { float x; uint8_t want; };
+    const E2Case e2_cases[] = {
+        {0.0f, 0}, {0.25f, 0}, {0.26f, 1}, {0.74f, 1}, {0.75f, 2}, {1.25f, 2}, {1.26f, 3},
+        {1.74f, 3}, {1.75f, 4}, {2.50f, 4}, {2.51f, 5}, {3.49f, 5}, {3.50f, 6}, {5.00f, 6}, {5.01f, 7},
+        {-0.25f, 8}, {-0.75f, 10}, {-1.75f, 12}, {-3.50f, 14}, {-6.0f, 15},
+        {std::numeric_limits<float>::quiet_NaN(), 0},
+    };
+    for (const auto& tc : e2_cases) {
+        if (kv_nvfp4_f32_to_e2m1(tc.x) != tc.want) {
+            std::fprintf(stderr, "FAIL kv_nvfp4: E2M1(%g)=%u want %u\n", tc.x, kv_nvfp4_f32_to_e2m1(tc.x), tc.want);
+            std::exit(1);
+        }
+    }
+    if (kv_nvfp4_bytes_per_head(256) != 144 || kv_nvfp4_bytes_per_row(2, 256) * 2 != 576) {
+        std::fprintf(stderr, "FAIL kv_nvfp4: unexpected layout byte sizes\n");
+        std::exit(1);
+    }
+
+    // [2/6] GPU store (direct + _at + non-16-multiple chunks + ring wrap) bitwise exact vs CPU reference
+    const int n_kv = 2, head_dim = 256;
+    const size_t head_b = kv_nvfp4_bytes_per_head(head_dim);
+    const size_t row_b = kv_nvfp4_bytes_per_row(n_kv, head_dim);
+    const int T = 131;  // non-16-multiple, crosses 64-key and 32-key block boundaries
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    std::vector<float> h_K((size_t) T * n_kv * head_dim), h_V((size_t) T * n_kv * head_dim);
+    for (float& x : h_K) x = nd(rng);
+    for (float& x : h_V) x = nd(rng);
+    // Inject all-zero and large-outlier sub-blocks
+    for (int i = 0; i < 16; ++i) h_K[i] = 0.0f;
+    h_K[16] = 35.0f;
+    h_V[32] = -28.0f;
+    h_K[(size_t) (T - 1) * n_kv * head_dim + 240] = 2600.0f;  // saturates UE4M3 scale clamp
+
+    std::vector<uint8_t> ref_k((size_t) T * row_b, 0), ref_v((size_t) T * row_b, 0);
+    std::vector<float> deq_k(h_K.size()), deq_v(h_V.size());
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < n_kv; ++h) {
+            const size_t foff = ((size_t) t * n_kv + h) * head_dim;
+            const size_t boff = ((size_t) t * n_kv + h) * head_b;
+            kv_nvfp4_quantize_head_host(h_K.data() + foff, head_dim, ref_k.data() + boff);
+            kv_nvfp4_quantize_head_host(h_V.data() + foff, head_dim, ref_v.data() + boff);
+            kv_nvfp4_dequantize_head_host(ref_k.data() + boff, head_dim, deq_k.data() + foff);
+            kv_nvfp4_dequantize_head_host(ref_v.data() + boff, head_dim, deq_v.data() + foff);
+        }
+    }
+
+    float *d_K = nullptr, *d_V = nullptr;
+    uint8_t *d_knv = nullptr, *d_vnv = nullptr;
+    long long* d_at = nullptr;
+    ck(cudaMalloc(&d_K, h_K.size() * 4), "m");
+    ck(cudaMalloc(&d_V, h_V.size() * 4), "m");
+    ck(cudaMalloc(&d_knv, ref_k.size()), "m");
+    ck(cudaMalloc(&d_vnv, ref_v.size()), "m");
+    ck(cudaMalloc(&d_at, sizeof(long long)), "m");
+    ck(cudaMemset(d_knv, 0, ref_k.size()), "z");
+    ck(cudaMemset(d_vnv, 0, ref_v.size()), "z");
+    ck(cudaMemcpy(d_K, h_K.data(), h_K.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_V, h_V.data(), h_V.size() * 4, cudaMemcpyHostToDevice), "c");
+
+    // Multi-turn non-16-multiple append: 19 (direct) + 13 (_at) + 7 (direct) + 37 (_at) + 55 (direct) = 131
+    const int chunks[5] = {19, 13, 7, 37, 55};
+    int cur = 0;
+    for (int ci = 0; ci < 5; ++ci) {
+        const int m = chunks[ci];
+        const float* kc = d_K + (size_t) cur * n_kv * head_dim;
+        const float* vc = d_V + (size_t) cur * n_kv * head_dim;
+        if ((ci & 1) == 0) {
+            q4_kv_store_nvfp4(kc, vc, d_knv, d_vnv, n_kv, head_dim, cur, m, st);
+        } else {
+            const long long p = cur;
+            ck(cudaMemcpyAsync(d_at, &p, sizeof(p), cudaMemcpyHostToDevice, st), "c");
+            q4_kv_store_nvfp4_at(kc, vc, d_knv, d_vnv, n_kv, head_dim, d_at, m, 0, st);
+        }
+        cur += m;
+    }
+    ck(cudaStreamSynchronize(st), "sync");
+    std::vector<uint8_t> got_k(ref_k.size()), got_v(ref_v.size());
+    ck(cudaMemcpy(got_k.data(), d_knv, ref_k.size(), cudaMemcpyDeviceToHost), "c");
+    ck(cudaMemcpy(got_v.data(), d_vnv, ref_v.size(), cudaMemcpyDeviceToHost), "c");
+    if (got_k != ref_k || got_v != ref_v) {
+        std::fprintf(stderr, "FAIL kv_nvfp4: GPU store mismatch vs CPU host reference\n");
+        std::exit(1);
+    }
+
+    // Ring-wrap store check (ring = 37, storing 55 rows from pos 19)
+    const int ring = 37;
+    uint8_t *d_rk = nullptr, *d_rv = nullptr;
+    ck(cudaMalloc(&d_rk, (size_t) ring * row_b), "m");
+    ck(cudaMalloc(&d_rv, (size_t) ring * row_b), "m");
+    ck(cudaMemset(d_rk, 0, (size_t) ring * row_b), "z");
+    ck(cudaMemset(d_rv, 0, (size_t) ring * row_b), "z");
+    const long long ring_pos = 19;
+    ck(cudaMemcpyAsync(d_at, &ring_pos, sizeof(ring_pos), cudaMemcpyHostToDevice, st), "c");
+    q4_kv_store_nvfp4_at(d_K + (size_t) 19 * n_kv * head_dim, d_V + (size_t) 19 * n_kv * head_dim,
+                         d_rk, d_rv, n_kv, head_dim, d_at, 55, ring, st);
+    ck(cudaStreamSynchronize(st), "sync");
+    std::vector<uint8_t> got_rk((size_t) ring * row_b), got_rv((size_t) ring * row_b);
+    ck(cudaMemcpy(got_rk.data(), d_rk, got_rk.size(), cudaMemcpyDeviceToHost), "c");
+    ck(cudaMemcpy(got_rv.data(), d_rv, got_rv.size(), cudaMemcpyDeviceToHost), "c");
+    for (int t = 19 + 55 - ring; t < 19 + 55; ++t) {
+        const size_t slot = (size_t) (t % ring);
+        if (std::memcmp(got_rk.data() + slot * row_b, ref_k.data() + (size_t) t * row_b, row_b) != 0 ||
+            std::memcmp(got_rv.data() + slot * row_b, ref_v.data() + (size_t) t * row_b, row_b) != 0) {
+            std::fprintf(stderr, "FAIL kv_nvfp4: ring-wrap store mismatch at t=%d\n", t);
+            std::exit(1);
+        }
+    }
+    cudaFree(d_rk);
+    cudaFree(d_rv);
+
+    // Helper: FP64 reference attention over dequantized NVFP4 KV
+    auto ref_qsa_fp64 = [&](const std::vector<float>& Q, int n_head, const std::vector<int32_t>& ids,
+                            const std::vector<int32_t>& cnts, int sel_cap, int rows, float scale) {
+        const int G = n_head / n_kv;
+        std::vector<float> out((size_t) rows * n_head * head_dim, 0.0f);
+        for (int qi = 0; qi < rows; ++qi) {
+            const int w = cnts[(size_t) qi];
+            if (w <= 0) continue;
+            for (int h = 0; h < n_head; ++h) {
+                const int kvh = h / G;
+                std::vector<double> sc((size_t) w);
+                double mx = -1e300;
+                for (int i = 0; i < w; ++i) {
+                    const int cell = ids[(size_t) qi * sel_cap + i];
+                    double dot = 0.0;
+                    for (int d = 0; d < head_dim; ++d)
+                        dot += (double) Q[((size_t) qi * n_head + h) * head_dim + d] *
+                               (double) deq_k[((size_t) cell * n_kv + kvh) * head_dim + d];
+                    sc[(size_t) i] = dot * (double) scale;
+                    if (sc[(size_t) i] > mx) mx = sc[(size_t) i];
+                }
+                double ls = 0.0;
+                for (int i = 0; i < w; ++i) { sc[(size_t) i] = std::exp(sc[(size_t) i] - mx); ls += sc[(size_t) i]; }
+                for (int d = 0; d < head_dim; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < w; ++i) {
+                        const int cell = ids[(size_t) qi * sel_cap + i];
+                        acc += sc[(size_t) i] * (double) deq_v[((size_t) cell * n_kv + kvh) * head_dim + d];
+                    }
+                    out[((size_t) qi * n_head + h) * head_dim + d] = (float) (acc / ls);
+                }
+            }
+        }
+        return out;
+    };
+
+    const float scale = 1.0f / std::sqrt((float) head_dim);
+
+    // [3/6 & 4/6] QSA NVFP4 decode (split-K) + prefill (SM80+ FP16 Tensor Core AND SIMT fallback) for G=8 and G=16
+    for (int n_head : {16, 32}) {
+        const int sel_cap = T;
+        const int nq_dec = 13;  // non-16-multiple <= 16 -> split-K decode
+        const int nq_pf = 23;   // non-16-multiple > 16 -> SM80+ TC prefill
+        const int dec_lens[13] = {1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 131};
+        const int pf_lens[23]  = {0, 1, 3, 7, 15, 16, 17, 29, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 95, 97, 113, 127, 131};
+
+        auto run_qsa_case = [&](int rows, const int* lens, bool force_simt, const char* label, float tol) {
+            std::vector<float> h_Q((size_t) rows * n_head * head_dim);
+            for (float& x : h_Q) x = nd(rng) * 0.5f;
+            std::vector<int32_t> h_ids((size_t) rows * sel_cap, -1);
+            std::vector<int32_t> h_cnt((size_t) rows);
+            for (int qi = 0; qi < rows; ++qi) {
+                h_cnt[(size_t) qi] = lens[qi];
+                for (int i = 0; i < lens[qi]; ++i) h_ids[(size_t) qi * sel_cap + i] = (i * 11 + qi * 5) % T;
+            }
+            auto ref = ref_qsa_fp64(h_Q, n_head, h_ids, h_cnt, sel_cap, rows, scale);
+
+            float *d_q = nullptr, *d_out = nullptr, *d_part = nullptr;
+            int32_t *d_ids = nullptr, *d_cnt = nullptr;
+            const size_t part_f = (size_t) 16 * n_head * 4 * (head_dim + 2);
+            ck(cudaMalloc(&d_q, h_Q.size() * 4), "m");
+            ck(cudaMalloc(&d_out, ref.size() * 4), "m");
+            ck(cudaMalloc(&d_part, part_f * 4), "m");
+            ck(cudaMalloc(&d_ids, h_ids.size() * 4), "m");
+            ck(cudaMalloc(&d_cnt, h_cnt.size() * 4), "m");
+            ck(cudaMemcpy(d_q, h_Q.data(), h_Q.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemset(d_out, 0, ref.size() * 4), "z");
+
+            q4_qsa_attend_nvfp4_tc(!force_simt);
+            q4_qsa_attend_nvfp4(d_q, d_knv, d_vnv, d_ids, sel_cap, d_cnt, d_out, d_part, part_f,
+                                head_dim, n_head, n_kv, rows, scale, 0, st);
+            q4_qsa_attend_nvfp4_tc(true);
+            ck(cudaStreamSynchronize(st), "sync");
+
+            std::vector<float> got(ref.size());
+            ck(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost), "c");
+            const float md = max_diff(got, ref);
+            cudaFree(d_q); cudaFree(d_out); cudaFree(d_part); cudaFree(d_ids); cudaFree(d_cnt);
+            if (md > tol || !std::isfinite(md)) {
+                std::fprintf(stderr, "FAIL kv_nvfp4 %s (n_head=%d): max_diff=%.3e (> %.3e)\n", label, n_head, md, tol);
+                std::exit(1);
+            }
+        };
+
+        run_qsa_case(nq_dec, dec_lens, false, "qsa_decode_split", 1e-4f);
+        run_qsa_case(nq_pf, pf_lens, false, "qsa_prefill_tc", 5e-4f);
+        run_qsa_case(nq_pf, pf_lens, true, "qsa_prefill_simt", 1e-4f);
+    }
+
+    // [5/6 & 6/6] Dense NVFP4 decode (direct pos, device at+room, whole+ml_out split-piece merge, multi-turn) & prefill
+    {
+        const int n_head = 16;
+        const int G = n_head / n_kv;
+        auto ref_dense_fp64 = [&](const std::vector<float>& Q, int pos, int rows, bool whole,
+                                  std::vector<float>* ref_ml = nullptr) {
+            std::vector<float> out((size_t) rows * n_head * head_dim, 0.0f);
+            if (ref_ml) ref_ml->assign((size_t) rows * n_head * 2, 0.0f);
+            for (int qi = 0; qi < rows; ++qi) {
+                const int nv = whole ? (pos + rows) : (pos + qi + 1);
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / G;
+                    std::vector<double> sc((size_t) nv);
+                    double mx = -1e300;
+                    for (int c = 0; c < nv; ++c) {
+                        double dot = 0.0;
+                        for (int d = 0; d < head_dim; ++d)
+                            dot += (double) Q[((size_t) qi * n_head + h) * head_dim + d] *
+                                   (double) deq_k[((size_t) c * n_kv + kvh) * head_dim + d];
+                        sc[(size_t) c] = dot * (double) scale;
+                        if (sc[(size_t) c] > mx) mx = sc[(size_t) c];
+                    }
+                    double ls = 0.0;
+                    for (int c = 0; c < nv; ++c) { sc[(size_t) c] = std::exp(sc[(size_t) c] - mx); ls += sc[(size_t) c]; }
+                    if (ref_ml) {
+                        const size_t r = (size_t) qi * n_head + h;
+                        (*ref_ml)[2 * r + 0] = (float) mx;
+                        (*ref_ml)[2 * r + 1] = (float) ls;
+                    }
+                    for (int d = 0; d < head_dim; ++d) {
+                        double acc = 0.0;
+                        for (int c = 0; c < nv; ++c)
+                            acc += sc[(size_t) c] * (double) deq_v[((size_t) c * n_kv + kvh) * head_dim + d];
+                        out[((size_t) qi * n_head + h) * head_dim + d] = (float) (acc / ls);
+                    }
+                }
+            }
+            return out;
+        };
+
+        const size_t part_f = (size_t) 16 * n_head * 8 * (head_dim + 2);
+        float *d_part = nullptr;
+        ck(cudaMalloc(&d_part, part_f * 4), "m");
+
+        // Multi-turn dense sequence: turn 1 prefill (pos=0, rows=29), turn 2 decode (pos=29, rows=4 via at+room=128),
+        // turn 3 continuation (pos=65, rows=1 via at+room=131), turn 4 full tail (pos=102, rows=29)
+        struct DenseCase { int pos; int rows; bool use_at; int room; bool whole; };
+        const DenseCase cases[] = {
+            {0, 29, false, 0, false},
+            {29, 4, true, 128, false},
+            {65, 1, true, 131, false},
+            {95, 7, false, 0, true},
+            {102, 29, false, 0, false},
+        };
+        for (const auto& dc : cases) {
+            std::vector<float> h_Q((size_t) dc.rows * n_head * head_dim);
+            for (float& x : h_Q) x = nd(rng) * 0.5f;
+            std::vector<float> ref_ml;
+            auto ref = ref_dense_fp64(h_Q, dc.pos, dc.rows, dc.whole, &ref_ml);
+
+            float *d_q = nullptr, *d_out = nullptr, *d_ml = nullptr;
+            ck(cudaMalloc(&d_q, h_Q.size() * 4), "m");
+            ck(cudaMalloc(&d_out, ref.size() * 4), "m");
+            ck(cudaMalloc(&d_ml, ref_ml.size() * 4), "m");
+            ck(cudaMemcpy(d_q, h_Q.data(), h_Q.size() * 4, cudaMemcpyHostToDevice), "c");
+            if (dc.use_at) {
+                const long long p = dc.pos;
+                ck(cudaMemcpyAsync(d_at, &p, sizeof(p), cudaMemcpyHostToDevice, st), "c");
+            }
+            q4_attend_nvfp4(d_q, d_knv, d_vnv, dc.pos, dc.rows, d_out, d_part, part_f,
+                            head_dim, n_head, n_kv, scale, st, dc.whole, dc.use_at ? d_at : nullptr, dc.room, 0, d_ml);
+            ck(cudaStreamSynchronize(st), "sync");
+            std::vector<float> got(ref.size()), got_ml(ref_ml.size());
+            ck(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost), "c");
+            ck(cudaMemcpy(got_ml.data(), d_ml, got_ml.size() * 4, cudaMemcpyDeviceToHost), "c");
+            const float md = max_diff(got, ref);
+            const float md_ml = max_diff(got_ml, ref_ml);
+            cudaFree(d_q); cudaFree(d_out); cudaFree(d_ml);
+            if (md > 1e-4f || md_ml > 5e-4f) {
+                std::fprintf(stderr, "FAIL kv_nvfp4 dense (pos=%d rows=%d at=%d whole=%d): out=%.3e ml=%.3e\n",
+                             dc.pos, dc.rows, (int) dc.use_at, (int) dc.whole, md, md_ml);
+                std::exit(1);
+            }
+        }
+
+        // Verify two-piece merge_attn_piece() matches full dense attention across a non-16-multiple split (73 + 58 = 131)
+        const int split = 73;
+        const int rows_m = 5;
+        std::vector<float> h_Q((size_t) rows_m * n_head * head_dim);
+        for (float& x : h_Q) x = nd(rng) * 0.5f;
+        auto ref_full = ref_dense_fp64(h_Q, T - rows_m, rows_m, false);
+        float *d_q = nullptr, *d_out1 = nullptr, *d_out2 = nullptr, *d_ml1 = nullptr, *d_ml2 = nullptr;
+        ck(cudaMalloc(&d_q, h_Q.size() * 4), "m");
+        ck(cudaMalloc(&d_out1, ref_full.size() * 4), "m");
+        ck(cudaMalloc(&d_out2, ref_full.size() * 4), "m");
+        ck(cudaMalloc(&d_ml1, (size_t) rows_m * n_head * 2 * 4), "m");
+        ck(cudaMalloc(&d_ml2, (size_t) rows_m * n_head * 2 * 4), "m");
+        ck(cudaMemcpy(d_q, h_Q.data(), h_Q.size() * 4, cudaMemcpyHostToDevice), "c");
+        // Piece 1: keys [0..split-1], all rows see all `split` keys (whole=true, pos=split-rows_m)
+        q4_attend_nvfp4(d_q, d_knv, d_vnv, split - rows_m, rows_m, d_out1, d_part, part_f,
+                        head_dim, n_head, n_kv, scale, st, true, nullptr, 0, 0, d_ml1);
+        // Piece 2: keys [split..T-1], causal starting at (T - rows_m) - split
+        q4_attend_nvfp4(d_q, d_knv + (size_t) split * row_b, d_vnv + (size_t) split * row_b,
+                        (T - rows_m) - split, rows_m, d_out2, d_part, part_f,
+                        head_dim, n_head, n_kv, scale, st, false, nullptr, 0, 0, d_ml2);
+        merge_attn_piece(d_out1, d_ml1, d_out2, d_ml2, rows_m, n_head, head_dim, st);
+        ck(cudaStreamSynchronize(st), "sync");
+        std::vector<float> got_merged(ref_full.size());
+        ck(cudaMemcpy(got_merged.data(), d_out1, got_merged.size() * 4, cudaMemcpyDeviceToHost), "c");
+        const float md_merge = max_diff(got_merged, ref_full);
+        cudaFree(d_q); cudaFree(d_out1); cudaFree(d_out2); cudaFree(d_ml1); cudaFree(d_ml2); cudaFree(d_part);
+        if (md_merge > 1e-4f) {
+            std::fprintf(stderr, "FAIL kv_nvfp4 two-piece merge: max_diff=%.3e\n", md_merge);
+            std::exit(1);
+        }
+    }
+
+    cudaFree(d_K); cudaFree(d_V); cudaFree(d_knv); cudaFree(d_vnv); cudaFree(d_at);
+    std::printf("PASS kv_nvfp4 (codec/FP16-exact, store+ring, QSA split-K/TC/SIMT G=8&16, dense+at+merge)\n");
+}
+#endif
 }  // namespace
 
 int main() {
@@ -1818,6 +2189,7 @@ int main() {
     test_loop_kernels(rng, st);
     test_loop_adapter_loader(rng, st);
     test_head2_pick(st);
+    test_kv_nvfp4(rng, st);
 #endif
     test_route_rows_nan_safety(st);
     ck(cudaStreamDestroy(st), "destroy");
