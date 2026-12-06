@@ -77,6 +77,8 @@ void Qwen4::begin_pass() {
 
 Qwen4::~Qwen4() {
     stop_ple_warmer();
+    if (bell_pending_) bell_unwind();
+    if (st_) cudaStreamSynchronize(cs(st_));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
 #endif
@@ -2657,7 +2659,9 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     if (std::exchange(moe_left_, false)) {
         float* tap_dst = nullptr;
         int64_t tap_stride = 0;
-        if (allow_df2_tap && df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
+        const bool loop_cd_here =
+            loop_on() && il == loop_core_end_ - 1 && pass_ + 1 >= loop_n_pass_ && loop_cd_omega_ != 0.f;
+        if (allow_df2_tap && !loop_cd_here && df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
             const int slot = df2_tap_slot_[(size_t) il];
             if (slot >= 0 && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
                 const int nt = df2_->n_taps();

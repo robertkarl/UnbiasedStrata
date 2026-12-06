@@ -188,23 +188,35 @@ private:
     JsonVal num() {
         const size_t start = p_;
         if (peek() == '-') ++p_;
+        const size_t digits_start = p_;
         while (p_ < s_.size() && std::isdigit((unsigned char) s_[p_])) ++p_;
+        if (p_ == digits_start) throw std::runtime_error("loop adapter JSON: invalid number");
         if (peek() == '.') {
             ++p_;
+            const size_t frac_start = p_;
             while (p_ < s_.size() && std::isdigit((unsigned char) s_[p_])) ++p_;
+            if (p_ == frac_start) throw std::runtime_error("loop adapter JSON: invalid fraction");
         }
         if (peek() == 'e' || peek() == 'E') {
             ++p_;
             if (peek() == '+' || peek() == '-') ++p_;
+            const size_t exp_start = p_;
             while (p_ < s_.size() && std::isdigit((unsigned char) s_[p_])) ++p_;
+            if (p_ == exp_start) throw std::runtime_error("loop adapter JSON: invalid exponent");
         }
         JsonVal v;
         v.kind = JsonVal::kNum;
         v.num = std::stod(s_.substr(start, p_ - start));
+        if (!std::isfinite(v.num)) throw std::runtime_error("loop adapter JSON: non-finite number");
         return v;
     }
 
     JsonVal arr() {
+        if (++depth_ > kMaxDepth) throw std::runtime_error("loop adapter JSON: nesting too deep");
+        struct DepthGuard {
+            int& d;
+            ~DepthGuard() { --d; }
+        } dg{depth_};
         take();  // '['
         JsonVal v;
         v.kind = JsonVal::kArr;
@@ -224,6 +236,11 @@ private:
     }
 
     JsonVal obj() {
+        if (++depth_ > kMaxDepth) throw std::runtime_error("loop adapter JSON: nesting too deep");
+        struct DepthGuard {
+            int& d;
+            ~DepthGuard() { --d; }
+        } dg{depth_};
         take();  // '{'
         JsonVal v;
         v.kind = JsonVal::kObj;
@@ -246,8 +263,10 @@ private:
         return v;
     }
 
+    static constexpr int kMaxDepth = 64;
     const std::string& s_;
     size_t p_ = 0;
+    int depth_ = 0;
 };
 
 inline float bf16_to_f32_scalar(uint16_t b) {
@@ -445,13 +464,16 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
     std::ifstream sf(st_path, std::ios::binary);
     if (!sf) throw std::runtime_error("cannot open loop adapter safetensors: " + st_path.string());
     sf.seekg(0, std::ios::end);
-    const uint64_t file_size = (uint64_t) sf.tellg();
+    const std::streampos end_pos = sf.tellg();
+    if (!sf || end_pos < 0)
+        throw std::runtime_error("cannot determine loop adapter safetensors size: " + st_path.string());
+    const uint64_t file_size = static_cast<uint64_t>(end_pos);
     sf.seekg(0, std::ios::beg);
     if (file_size < 8) throw std::runtime_error("loop adapter safetensors file is truncated");
 
     uint64_t header_len = 0;
     sf.read(reinterpret_cast<char*>(&header_len), 8);
-    if (!sf || header_len == 0 || header_len > (64ull << 20) || 8 + header_len > file_size)
+    if (!sf || header_len == 0 || header_len > (64ull << 20) || header_len > file_size - 8)
         throw std::runtime_error("invalid safetensors header length in " + st_path.string());
 
     std::string hdr_str((size_t) header_len, '\0');
@@ -459,8 +481,17 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
     if (!sf) throw std::runtime_error("failed reading safetensors header in " + st_path.string());
 
     const uint64_t data_base = 8 + header_len;
+    const uint64_t payload_size = file_size - data_base;
     const JsonVal hdr = JsonParser(hdr_str).parse();
     if (hdr.kind != JsonVal::kObj) throw std::runtime_error("safetensors header is not a JSON object");
+
+    auto parse_nonneg_u64 = [](const JsonVal& v, const char* what, const std::string& name) -> uint64_t {
+        if (v.kind != JsonVal::kNum || !std::isfinite(v.num) || v.num < 0.0 ||
+            v.num > 9007199254740991.0 || std::floor(v.num) != v.num) {
+            throw std::runtime_error(std::string("malformed safetensors ") + what + " for: " + name);
+        }
+        return static_cast<uint64_t>(v.num);
+    };
 
     std::map<std::string, StEntry> entries;
     for (const auto& [name, val] : hdr.obj) {
@@ -482,20 +513,27 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
             !offs || offs->kind != JsonVal::kArr || offs->arr.size() != 2)
             throw std::runtime_error("malformed safetensors entry: " + name);
         e.dtype = dt->str;
-        for (const JsonVal& d : sh->arr) e.shape.push_back((int64_t) std::llround(d.num));
-        e.off0 = (uint64_t) std::llround(offs->arr[0].num);
-        e.off1 = (uint64_t) std::llround(offs->arr[1].num);
-        if (e.off1 < e.off0 || data_base + e.off1 > file_size)
+        for (const JsonVal& d : sh->arr) {
+            const uint64_t dim = parse_nonneg_u64(d, "shape", name);
+            if (dim == 0 || dim > static_cast<uint64_t>(INT64_MAX))
+                throw std::runtime_error("invalid safetensors shape dimension for: " + name);
+            e.shape.push_back(static_cast<int64_t>(dim));
+        }
+        e.off0 = parse_nonneg_u64(offs->arr[0], "data_offsets[0]", name);
+        e.off1 = parse_nonneg_u64(offs->arr[1], "data_offsets[1]", name);
+        if (e.off1 < e.off0 || e.off1 > payload_size)
             throw std::runtime_error("out-of-bounds safetensors offsets for: " + name);
         entries[name] = std::move(e);
     }
 
     auto has = [&](const std::string& k) { return entries.find(k) != entries.end(); };
-    auto read_raw = [&](const StEntry& e) -> std::vector<uint8_t> {
-        const size_t nb = (size_t) (e.off1 - e.off0);
-        std::vector<uint8_t> buf(nb);
+    auto read_raw = [&](const StEntry& e, size_t expected_bytes, const std::string& k) -> std::vector<uint8_t> {
+        const uint64_t nb = e.off1 - e.off0;
+        if (nb != static_cast<uint64_t>(expected_bytes))
+            throw std::runtime_error("bad " + e.dtype + " byte size: " + k);
+        std::vector<uint8_t> buf(expected_bytes);
         sf.seekg((std::streamoff) (data_base + e.off0), std::ios::beg);
-        sf.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) nb);
+        sf.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) expected_bytes);
         if (!sf) throw std::runtime_error("failed reading safetensors payload");
         return buf;
     };
@@ -506,25 +544,29 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
         auto it = entries.find(k);
         if (it == entries.end()) throw std::runtime_error("missing required loop adapter tensor: " + k);
         const StEntry& e = it->second;
+        if (e.shape.empty()) throw std::runtime_error("empty shape for tensor: " + k);
         int64_t ne = 1;
-        for (int64_t d : e.shape) ne *= d;
+        for (int64_t d : e.shape) {
+            if (d <= 0 || ne > INT64_MAX / d)
+                throw std::runtime_error("overflow or invalid shape for tensor: " + k);
+            ne *= d;
+        }
         if (ne != expected_elems)
             throw std::runtime_error("tensor '" + k + "' element count mismatch: expected " +
                                      std::to_string(expected_elems) + ", got " + std::to_string(ne));
-        const auto raw = read_raw(e);
         std::vector<float> v((size_t) ne);
         if (e.dtype == "F32") {
-            if (raw.size() != (size_t) ne * 4) throw std::runtime_error("bad F32 byte size: " + k);
+            const auto raw = read_raw(e, (size_t) ne * 4, k);
             std::memcpy(v.data(), raw.data(), raw.size());
         } else if (e.dtype == "BF16") {
-            if (raw.size() != (size_t) ne * 2) throw std::runtime_error("bad BF16 byte size: " + k);
+            const auto raw = read_raw(e, (size_t) ne * 2, k);
             for (int64_t i = 0; i < ne; ++i) {
                 uint16_t b = 0;
                 std::memcpy(&b, raw.data() + (size_t) i * 2, 2);
                 v[(size_t) i] = bf16_to_f32_scalar(b);
             }
         } else if (e.dtype == "F16") {
-            if (raw.size() != (size_t) ne * 2) throw std::runtime_error("bad F16 byte size: " + k);
+            const auto raw = read_raw(e, (size_t) ne * 2, k);
             for (int64_t i = 0; i < ne; ++i) {
                 uint16_t h = 0;
                 std::memcpy(&h, raw.data() + (size_t) i * 2, 2);
@@ -541,15 +583,16 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
         auto it = entries.find(k);
         if (it == entries.end()) throw std::runtime_error("missing required loop adapter tensor: " + k);
         const StEntry& e = it->second;
+        if (rows_file <= 0 || cols_file <= 0 || rows_file > INT64_MAX / cols_file)
+            throw std::runtime_error("invalid matrix dimensions for tensor: " + k);
         if (e.shape.size() != 2 || e.shape[0] != rows_file || e.shape[1] != cols_file) {
             throw std::runtime_error("tensor '" + k + "' shape mismatch: expected [" + std::to_string(rows_file) +
                                      ", " + std::to_string(cols_file) + "]");
         }
-        const auto raw = read_raw(e);
         const int64_t ne = rows_file * cols_file;
         std::vector<uint16_t> dst((size_t) ne);
         if (e.dtype == "BF16") {
-            if (raw.size() != (size_t) ne * 2) throw std::runtime_error("bad BF16 byte size: " + k);
+            const auto raw = read_raw(e, (size_t) ne * 2, k);
             const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data());
             for (int64_t r = 0; r < rows_file; ++r) {
                 for (int64_t c = 0; c < cols_file; ++c) {
@@ -557,7 +600,7 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
                 }
             }
         } else if (e.dtype == "F32") {
-            if (raw.size() != (size_t) ne * 4) throw std::runtime_error("bad F32 byte size: " + k);
+            const auto raw = read_raw(e, (size_t) ne * 4, k);
             const float* src = reinterpret_cast<const float*>(raw.data());
             for (int64_t r = 0; r < rows_file; ++r) {
                 for (int64_t c = 0; c < cols_file; ++c) {
@@ -565,7 +608,7 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
                 }
             }
         } else if (e.dtype == "F16") {
-            if (raw.size() != (size_t) ne * 2) throw std::runtime_error("bad F16 byte size: " + k);
+            const auto raw = read_raw(e, (size_t) ne * 2, k);
             const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data());
             for (int64_t r = 0; r < rows_file; ++r) {
                 for (int64_t c = 0; c < cols_file; ++c) {
@@ -591,8 +634,9 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
         auto it = entries.find("workspace_entry.entry_a_t");
         if (it == entries.end() || it->second.shape.size() != 2 || it->second.shape[0] != 2 * hc_dim)
             throw std::runtime_error("missing or bad workspace_entry.entry_a_t (expected [2*hc*D, rank])");
-        out.cfg.entry_rank = (int) it->second.shape[1];
-        if (out.cfg.entry_rank <= 0) throw std::runtime_error("invalid workspace_entry rank");
+        const int64_t er = it->second.shape[1];
+        if (er <= 0 || er > 65536) throw std::runtime_error("invalid workspace_entry rank");
+        out.cfg.entry_rank = (int) er;
     }
 
     out.entry_norm_s = read_f32("workspace_entry.norm_s.weight", hc_dim);
@@ -610,8 +654,9 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
         auto it = entries.find(pfx + "mix_a_t");
         if (it == entries.end() || it->second.shape.size() != 2 || it->second.shape[0] != hc_dim)
             throw std::runtime_error("missing or bad " + pfx + "mix_a_t (expected [hc*D, rank])");
-        const int r = (int) it->second.shape[1];
-        if (r <= 0) throw std::runtime_error("invalid mixer rank at layer " + std::to_string(lid));
+        const int64_t r64 = it->second.shape[1];
+        if (r64 <= 0 || r64 > 65536) throw std::runtime_error("invalid mixer rank at layer " + std::to_string(lid));
+        const int r = (int) r64;
         if (out.cfg.mixer_rank == 0) out.cfg.mixer_rank = r;
         else if (out.cfg.mixer_rank != r)
             throw std::runtime_error("inconsistent mixer ranks across layers");

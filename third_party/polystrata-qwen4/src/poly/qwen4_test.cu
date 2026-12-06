@@ -1333,6 +1333,63 @@ void test_loop_adapter_loader(std::mt19937& rng, cudaStream_t st) {
         std::exit(1);
     }
 
+    // Security regressions for untrusted safetensors / JSON sidecars (negative offset wraparound,
+    // negative/overflow shape dims, and deeply nested JSON > 64).
+    auto write_raw_st = [&](const fs::path& dir, const std::string& cfg_json,
+                            const std::string& hdr_json, const std::string& payload) {
+        fs::create_directories(dir);
+        std::ofstream(dir / "loop_adapter_mlx.json") << cfg_json;
+        std::ofstream sf(dir / "loop_adapter_mlx.safetensors", std::ios::binary);
+        const uint64_t hl = hdr_json.size();
+        sf.write(reinterpret_cast<const char*>(&hl), 8);
+        sf.write(hdr_json.data(), (std::streamsize) hdr_json.size());
+        sf.write(payload.data(), (std::streamsize) payload.size());
+    };
+    const std::string minimal_cfg =
+        "{\"format\":\"looped_qwen_v4_mlx_prefolded\",\"num_passes\":2,\"core_start\":12,\"core_end\":28,"
+        "\"hc_count\":4,\"hidden_size\":16,\"mixer_layers\":[15],\"mixer_source\":\"core_exit\","
+        "\"s_hat_mode\":\"rms_match\",\"delta_rms_match\":true}";
+    // (a) Negative data_offsets wraparound (poc_oob4)
+    {
+        const fs::path bad_dir = tmp_root / "bad_neg_off";
+        std::string pad(128, 'A');
+        std::string hdr = "{\"__metadata__\":{\"pad\":\"" + pad + "\"},"
+                          "\"workspace_entry.norm_s.weight\":{\"dtype\":\"F32\",\"shape\":[64],"
+                          "\"data_offsets\":[-257,-1]}}";
+        write_raw_st(bad_dir, minimal_cfg, hdr, std::string(16, '\0'));
+        bool rejected = false;
+        try { (void) load_qwen4_loop_adapter(bad_dir.string()); } catch (const std::exception&) { rejected = true; }
+        if (!rejected) {
+            std::fprintf(stderr, "FAIL loop_adapter_loader: accepted negative safetensors data_offsets\n");
+            std::exit(1);
+        }
+    }
+    // (b) Negative shape dims ([-1, -64])
+    {
+        const fs::path bad_dir = tmp_root / "bad_neg_shape";
+        std::string hdr = "{\"workspace_entry.norm_s.weight\":{\"dtype\":\"F32\",\"shape\":[-1,-64],"
+                          "\"data_offsets\":[0,256]}}";
+        write_raw_st(bad_dir, minimal_cfg, hdr, std::string(256, '\0'));
+        bool rejected = false;
+        try { (void) load_qwen4_loop_adapter(bad_dir.string()); } catch (const std::exception&) { rejected = true; }
+        if (!rejected) {
+            std::fprintf(stderr, "FAIL loop_adapter_loader: accepted negative shape dimension\n");
+            std::exit(1);
+        }
+    }
+    // (c) Deeply nested JSON (> 64 levels)
+    {
+        const fs::path bad_dir = tmp_root / "bad_deep_json";
+        std::string deep = "{\"a\":" + std::string(80, '[') + "0" + std::string(80, ']') + "}";
+        write_raw_st(bad_dir, minimal_cfg, deep, std::string(16, '\0'));
+        bool rejected = false;
+        try { (void) load_qwen4_loop_adapter(bad_dir.string()); } catch (const std::exception&) { rejected = true; }
+        if (!rejected) {
+            std::fprintf(stderr, "FAIL loop_adapter_loader: accepted deeply nested JSON\n");
+            std::exit(1);
+        }
+    }
+
     // End-to-end GPU WorkspaceEntry + Mixer forward pass using loaded BF16 transposed weights vs FP64 reference.
     const int rows = 3;
     const auto anc = rand_vec((size_t) rows * S, rng, 1.5f);
