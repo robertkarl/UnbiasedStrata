@@ -1031,6 +1031,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             const float w0 = (lane < n_here) ? expf(s0 - m_new) : 0.0f;
             const float w1 = (lane + 32 < n_here) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
+            __syncwarp();
             if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
             if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
             if (lane == 0) {
@@ -3123,6 +3124,7 @@ q4_qsa_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __r
             const float w0 = (lane < n_here && s0 > -FLT_MAX * 0.5f) ? expf(s0 - m_new) : 0.0f;
             const float w1 = (lane + 32 < n_here && s1 > -FLT_MAX * 0.5f) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
+            __syncwarp();
             if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
             if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
             if (lane == 0) {
@@ -3549,6 +3551,7 @@ q4_attend_nvfp4_split_kernel(const float* __restrict__ q, const uint8_t* __restr
             const float w0 = (lane < n_here && s0 > -INFINITY) ? expf(s0 - m_new) : 0.0f;
             const float w1 = (lane + 32 < n_here && s1 > -INFINITY) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
+            __syncwarp();
             if (lane < n_here) spt[lane][h] = w0;
             if (lane + 32 < n_here) spt[lane + 32][h] = w1;
             if (lane == 0) {
@@ -3756,6 +3759,7 @@ q4_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __restr
             const float w0 = (lane < n_here && s0 > -INFINITY) ? expf(s0 - m_new) : 0.0f;
             const float w1 = (lane + 32 < n_here && s1 > -INFINITY) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
+            __syncwarp();
             if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
             if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
             if (lane == 0) {
@@ -3830,7 +3834,7 @@ void q4_kv_store_nvfp4(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t
         rows = ring;
     }
     const unsigned planes = (v != nullptr && v_nvfp4 != nullptr) ? 2u : 1u;
-    const unsigned bdim = (unsigned) (head_dim >= 32 ? head_dim : 32);
+    const unsigned bdim = (unsigned) ((head_dim + 31) & ~31);
     const dim3 grid((unsigned) rows, (unsigned) n_kv, planes);
     q4_kv_store_nvfp4_kernel<<<grid, bdim, 0, cs(stream)>>>(k, v, k_nvfp4, v_nvfp4, n_kv, head_dim, pos, nullptr,
                                                             row_off, ring);
@@ -3851,7 +3855,7 @@ void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint
         rows = ring;
     }
     const unsigned planes = (v != nullptr && v_nvfp4 != nullptr) ? 2u : 1u;
-    const unsigned bdim = (unsigned) (head_dim >= 32 ? head_dim : 32);
+    const unsigned bdim = (unsigned) ((head_dim + 31) & ~31);
     const dim3 grid((unsigned) rows, (unsigned) n_kv, planes);
     q4_kv_store_nvfp4_kernel<<<grid, bdim, 0, cs(stream)>>>(k, v, k_nvfp4, v_nvfp4, n_kv, head_dim, 0, at,
                                                             row_off, ring);

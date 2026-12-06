@@ -1838,7 +1838,7 @@ void test_kv_nvfp4(std::mt19937& rng, cudaStream_t st) {
         }
         for (int q = 0; q < 16; ++q) {
             const double p64 = (double) kv_nvfp4_e2m1_to_f32((uint8_t) q) * (double) v;
-            const __half h = __float2half_rn((float) p64);
+            const __half h = __float2half((float) p64);
             const double p16 = (double) __half2float(h);
             if (p64 != p16) {
                 std::fprintf(stderr, "FAIL kv_nvfp4: E2M1*UE4M3 not exact in FP16 at c=%d q=%d (%.10g vs %.10g)\n",
@@ -1956,6 +1956,47 @@ void test_kv_nvfp4(std::mt19937& rng, cudaStream_t st) {
     }
     cudaFree(d_rk);
     cudaFree(d_rv);
+
+    // Non-32-multiple head_dim (48 = 3*16): exercises warp-rounded blockDim (64) without partial-warp shfl UB
+    {
+        const int hd48 = 48, nkv48 = 2, rows48 = 5;
+        const size_t hb48 = kv_nvfp4_bytes_per_head(hd48);
+        const size_t rb48 = kv_nvfp4_bytes_per_row(nkv48, hd48);
+        std::vector<float> hk48((size_t) rows48 * nkv48 * hd48), hv48((size_t) rows48 * nkv48 * hd48);
+        for (float& x : hk48) x = nd(rng);
+        for (float& x : hv48) x = nd(rng);
+        std::vector<uint8_t> rk48((size_t) rows48 * rb48, 0), rv48((size_t) rows48 * rb48, 0);
+        for (int t = 0; t < rows48; ++t) {
+            for (int h = 0; h < nkv48; ++h) {
+                const size_t fo = ((size_t) t * nkv48 + h) * hd48;
+                const size_t bo = ((size_t) t * nkv48 + h) * hb48;
+                kv_nvfp4_quantize_head_host(hk48.data() + fo, hd48, rk48.data() + bo);
+                kv_nvfp4_quantize_head_host(hv48.data() + fo, hd48, rv48.data() + bo);
+            }
+        }
+        float *dk48 = nullptr, *dv48 = nullptr;
+        uint8_t *dqk48 = nullptr, *dqv48 = nullptr;
+        ck(cudaMalloc(&dk48, hk48.size() * 4), "m");
+        ck(cudaMalloc(&dv48, hv48.size() * 4), "m");
+        ck(cudaMalloc(&dqk48, rk48.size()), "m");
+        ck(cudaMalloc(&dqv48, rv48.size()), "m");
+        ck(cudaMemcpy(dk48, hk48.data(), hk48.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dv48, hv48.data(), hv48.size() * 4, cudaMemcpyHostToDevice), "c");
+        q4_kv_store_nvfp4(dk48, dv48, dqk48, dqv48, nkv48, hd48, 0, 2, st);
+        const long long p48 = 2;
+        ck(cudaMemcpyAsync(d_at, &p48, sizeof(p48), cudaMemcpyHostToDevice, st), "c");
+        q4_kv_store_nvfp4_at(dk48 + (size_t) 2 * nkv48 * hd48, dv48 + (size_t) 2 * nkv48 * hd48,
+                             dqk48, dqv48, nkv48, hd48, d_at, rows48 - 2, 0, st);
+        ck(cudaStreamSynchronize(st), "sync");
+        std::vector<uint8_t> gk48(rk48.size()), gv48(rv48.size());
+        ck(cudaMemcpy(gk48.data(), dqk48, rk48.size(), cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(gv48.data(), dqv48, rv48.size(), cudaMemcpyDeviceToHost), "c");
+        cudaFree(dk48); cudaFree(dv48); cudaFree(dqk48); cudaFree(dqv48);
+        if (gk48 != rk48 || gv48 != rv48) {
+            std::fprintf(stderr, "FAIL kv_nvfp4: head_dim=48 GPU store mismatch vs CPU host reference\n");
+            std::exit(1);
+        }
+    }
 
     // Helper: FP64 reference attention over dequantized NVFP4 KV
     auto ref_qsa_fp64 = [&](const std::vector<float>& Q, int n_head, const std::vector<int32_t>& ids,

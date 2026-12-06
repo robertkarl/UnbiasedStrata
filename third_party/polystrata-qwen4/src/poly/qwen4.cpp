@@ -552,13 +552,11 @@ void Qwen4::validate_draft_head_options() {
     draft_vocab_file_ = !opt_.draft_vocab_file.empty() ? opt_.draft_vocab_file : (env_vf && *env_vf ? env_vf : "");
 
     bool env_q4_on = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (const char* env_q4 = std::getenv("STRATA_QWEN4_DRAFT_HEAD_Q4"); env_q4 && *env_q4) {
         if (std::strcmp(env_q4, "1") == 0) env_q4_on = true;
         else if (std::strcmp(env_q4, "0") == 0) env_q4_on = false;
         else throw std::runtime_error(std::string("qwen4: STRATA_QWEN4_DRAFT_HEAD_Q4=") + env_q4 + " (expected 0 or 1)");
     }
-#endif
     draft_head_q4_ = opt_.draft_head_q4 || env_q4_on;
 
     bool h2_on = false;
@@ -616,9 +614,9 @@ void Qwen4::load_drafter() {
         const int64_t n_rows = !draft_vocab_ids_.empty() ? (int64_t) draft_vocab_ids_.size()
                                                          : (int64_t) Engine::draft_rows();
         const size_t orig_row_bytes =
-            (output_.type == kTypeF32)    ? ((size_t) n_embd_ * 4u)
-            : (output_.type == kTypeBF16) ? ((size_t) n_embd_ * 2u)
-                                          : kernels::native_mmvq_weight_bytes((int) output_.type, n_embd_, 1);
+            (output_.type == kTypeF32)                              ? ((size_t) n_embd_ * 4u)
+            : (output_.type == kTypeF16 || output_.type == kTypeBF16) ? ((size_t) n_embd_ * 2u)
+                                                                    : kernels::native_mmvq_weight_bytes((int) output_.type, n_embd_, 1);
         if (!draft_vocab_ids_.empty()) {
             const size_t dv_bytes = draft_vocab_ids_.size() * sizeof(int32_t);
             mtp_dvocab_ = (int32_t*) dmalloc(dv_bytes, "MTP curated draft vocab");
