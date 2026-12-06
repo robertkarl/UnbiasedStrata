@@ -469,7 +469,35 @@ void Qwen4::load_drafter() {
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
+#if !defined(STRATA_GPU_METAL)
+    // STRATA_QWEN4_DRAFT_HEAD2=1 (opt-in): the block's guesses from a 2-bit copy of the whole output matrix
+    // (pick_guess()), every token of the vocabulary where the head's own product takes the first 131,072
+    // (guess_vocab()), in less time: a guess outside them has no chance, and in French, Dutch or Russian prose 13 to 66%
+    // of the tokens are.  It costs 152 MiB of VRAM, which English text, nearly all below 131,072, gets nothing for.
+    const char* h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
+    // (not with --no-draft, --window 1 or a DFlash2 drafter: the block does not guess then)
+    if (h2 && h2[0] == '1' && opt_.draft && opt_.window != 1 && opt_.draft_model.empty() && output_.p &&
+        output_.type == 14u /* Q6_K */ && output_.n_in == 2048) {
+        head2_rows_ = opt_.draft_vocab > 0 ? std::min(opt_.draft_vocab, n_vocab_) : n_vocab_;
+        head2_ = dmalloc(q4_head2_bytes(head2_rows_), "the draft head's 2-bit copy");
+        head2_scratch_ = dmalloc(q4_head2_scratch_bytes(head2_rows_), "scratch");
+        q4_head2_pack(output_.p, output_.n_in, head2_rows_, head2_, st_);
+        ck(cudaStreamSynchronize(cs(st_)), "the draft head's 2-bit copy");
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: the draft block's guesses from a 2-bit copy of the output matrix (%d rows, "
+                     "%.0f MiB)\n",
+                     head2_rows_, q4_head2_bytes(head2_rows_) / 1048576.0);
+    }
+#endif
 }
+
+#if !defined(STRATA_GPU_METAL)
+bool Qwen4::pick_guess(Likeliest* out) {
+    if (!head2_) return false;
+    q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
+    return true;
+}
+#endif
 
 void Qwen4::load_block_drafter() {
     if (opt_.draft_model.empty() || !opt_.draft || opt_.window <= 1 || dg_) return;
@@ -3038,6 +3066,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+    if (head2_) return;   // pick_guess() scores the rows from xn_
     Dev head = output_;
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);

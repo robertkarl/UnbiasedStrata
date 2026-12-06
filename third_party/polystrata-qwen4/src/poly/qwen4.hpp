@@ -78,6 +78,9 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
+#if !defined(STRATA_GPU_METAL)
+    bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
+#endif
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -319,6 +322,9 @@ private:
     uint32_t ple_type_ = 0;
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
+    void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
+    void* head2_scratch_ = nullptr;
+    int head2_rows_ = 0;
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
