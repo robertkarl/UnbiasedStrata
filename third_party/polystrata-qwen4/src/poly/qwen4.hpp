@@ -3,7 +3,8 @@
 // Hyper-connections (hc parallel residual streams, default 4) with gated residual read/write around every token mixer
 // and MoE FFN, and a final output_hc_* mixer in place of output_norm.  Hybrid layers: 3/4 Gated Delta Net (sigmoid
 // output gate) + 1/4 Query-Sparse Attention (QSA, block-4 mean-pooled indexer selecting top-512 blocks + tail).
-// Optional Per-Layer Embedding (PLE) n-gram engram on blk.1 (table stays mmap'd on host; lookup + H2D prefetched in
+// Optional Per-Layer Embedding (PLE) n-gram engram on blk.1 (table mapped on host, or with --ple-direct its rows read
+// straight from disk through the Direct n-gram row reader with a ~100 MB row cache; lookup + H2D prefetched in
 // begin_step() before blk.0).  Optional 1-layer 4-stream MTP draft block (blk.40) reading raw trunk residual.
 #pragma once
 
@@ -12,6 +13,9 @@
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 #include "qwen4_loop.hpp"
+#if !defined(STRATA_GPU_METAL)
+#include "strata/ngram/ple_reader.hpp"
+#endif
 
 #include <array>
 #include <atomic>
@@ -96,6 +100,7 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    size_t direct_file_bytes() const override { return ple_direct_ ? ple_table_bytes_ : 0; }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;
@@ -318,10 +323,16 @@ private:
     int ple_conv_k_ = 4, ple_dil_ = 3, ple_hist_len_ = 9;
     int32_t ple_eos_ = 0, ple_img_ = 0;
     std::vector<uint64_t> ple_mult_, ple_offsets_, ple_vocab_sizes_;
-    const uint8_t* ple_table_ = nullptr;
+    const uint8_t* ple_table_ = nullptr;   ///< the mapped table, only when the rows are not read from disk
     uint32_t ple_type_ = 0;
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
+    size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
+#if !defined(STRATA_GPU_METAL)
+    std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
+#endif
+    uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+    bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;
     int head2_rows_ = 0;
