@@ -3327,7 +3327,29 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
     for (int k = 0; k < n_used_; ++k) w[k] /= denom;
 }
 
-bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
+void Qwen4::slots_moved() {
+    if (!(opt_.cache_bias > 0.f)) return;
+    const size_t ne = (size_t) n_expert_;
+    std::vector<float> b(layers_.size() * ne, 0.f);
+    if (b.empty()) return;
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t nslot = std::min(ne, L.slot.size());
+        for (size_t e = 0; e < nslot; ++e)
+            if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+    }
+    if (!cache_b_) cache_b_ = (float*) dmalloc(b.size() * sizeof(float), "scratch");
+    h2d(cache_b_, b.data(), b.size() * sizeof(float));
+    sync_st("cache bias");
+}
+
+bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
+    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
+        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
+                   true, 0.f, ids, w, st_);
+        return true;
+    }
     route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
     return true;
 }
