@@ -106,7 +106,8 @@ protected:
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
-    size_t direct_file_bytes() const override { return ple_direct_ ? ple_table_bytes_ : 0; }
+    size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
+    size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;
@@ -358,6 +359,9 @@ private:
     uint64_t ple_table_rows_ = 0;
     size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
     uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+    std::unique_ptr<strata::GgufFile> ple_gg_;   ///< external PLE table GGUF (--ple-gguf); null when read from gg_
+    size_t ple_gg_bytes_ = 0;                    ///< file_size() of ple_gg_ (0 when null)
+    size_t gg_shadowed_ple_bytes_ = 0;           ///< unused per_layer_token_embd bytes inside gg_ when --ple-gguf overrides it
 #if !defined(STRATA_GPU_METAL)
     static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
     std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place

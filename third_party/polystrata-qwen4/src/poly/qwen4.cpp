@@ -258,6 +258,11 @@ void Qwen4::load_geometry() {
     // Optional PLE (Per-Layer Embedding) n-gram engram
     has_ple_ = false;
     ple_layer_ = -1;
+    ple_direct_ = false;
+    ple_table_ = nullptr;
+    ple_gg_.reset();
+    ple_gg_bytes_ = 0;
+    gg_shadowed_ple_bytes_ = 0;
     if (const MetaValue* pl = find("ple.layers"); pl && pl->type == MetaType::ARRAY && !pl->items.empty()) {
         need(pl->items.size() == 1, "only single-layer PLE is supported");
         ple_layer_ = (int) pl->items[0].u;
@@ -300,13 +305,29 @@ void Qwen4::load_geometry() {
         // straight off the disk through the same Direct n-gram row reader the Flash Next engine uses for its own
         // PLE: unbuffered reads, a ~100 MB row cache, a keep-alive for the SSD - a few tens of MB of host RAM for a
         // 150M-row table instead of paging a full map.  A reader that cannot open the file falls back to the map.
-        const TensorInfo* pt = gg_->find("per_layer_token_embd.weight");
-        need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
-             "missing or bad per_layer_token_embd.weight");
+        // With --ple-gguf PATH (opt-in), per_layer_token_embd.weight is taken from that GGUF instead of gg_.
+        const TensorInfo* pt = nullptr;
+        const uint8_t* table_bytes = nullptr;
+        size_t payload = 0;
+        if (!opt_.ple_gguf.empty()) {
+            ple_gg_ = std::make_unique<strata::GgufFile>(opt_.ple_gguf);
+            ple_gg_bytes_ = (size_t) ple_gg_->file_size();
+            pt = ple_gg_->find("per_layer_token_embd.weight");
+            need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
+                 "missing or bad per_layer_token_embd.weight in --ple-gguf");
+            table_bytes = ple_gg_->tensor_data(*pt);
+            payload = Shards::tensor_payload(*ple_gg_, *pt);
+            if (const TensorInfo* shadowed = gg_->find("per_layer_token_embd.weight"))
+                gg_shadowed_ple_bytes_ = gg_->payload(*shadowed);
+        } else {
+            pt = gg_->find("per_layer_token_embd.weight");
+            need(pt != nullptr && pt->shape.size() == 2 && (int) pt->shape[0] == ple_head_dim_,
+                 "missing or bad per_layer_token_embd.weight");
+            table_bytes = gg_->data(*pt);
+            payload = gg_->payload(*pt);
+        }
         ple_type_ = pt->type;
         ple_table_rows_ = pt->shape[1];
-        const uint8_t* table_bytes = gg_->data(*pt);
-        const size_t payload = gg_->payload(*pt);
         need(ple_table_rows_ > 0 && payload % ple_table_rows_ == 0, "bad per_layer_token_embd payload");
         ple_row_bytes_ = payload / (size_t) ple_table_rows_;
         ple_table_bytes_ = payload;
@@ -322,12 +343,26 @@ void Qwen4::load_geometry() {
         // Metal keeps the map: its unified-memory path writes small gathers into ple_emb_'s host view with no
         // copy at all, and there the map costs nothing extra.  Everywhere else the reader's own reads replace it.
         if (opt_.ple_direct) {
-            const auto [file, off] = gg_->place(table_bytes);
-            if (file >= 0) {
+            std::string ple_path;
+            uint64_t ple_off = 0;
+            bool have_loc = false;
+            if (ple_gg_) {
+                ple_path = ple_gg_->path();
+                ple_off = ple_gg_->data_start() + pt->offset;
+                have_loc = true;
+            } else {
+                const auto [file, off] = gg_->place(table_bytes);
+                if (file >= 0) {
+                    ple_path = gg_->paths()[(size_t) file];
+                    ple_off = off;
+                    have_loc = true;
+                }
+            }
+            if (have_loc) {
                 ple_reader_ = std::make_unique<strata::ngram::PleReader>();
                 std::string err;
-                if (ple_reader_->open(gg_->paths()[(size_t) file], (uint64_t) off, ple_table_rows_, 256, 1u << 20,
-                                      err, true, (uint32_t) ple_row_bytes_)) {
+                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, 1u << 20, err, true,
+                                      (uint32_t) ple_row_bytes_)) {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
@@ -350,7 +385,14 @@ void Qwen4::load_geometry() {
         }
 #endif
         if (!ple_direct_) ple_table_ = table_bytes;
+        if (ple_gg_) {
+            std::fprintf(stderr, "strata-poly: qwen4: PLE table from %s (%s, %llu rows, %.2f GiB, %s)\n",
+                         ple_gg_->path().c_str(), pt->type_name(), (unsigned long long) ple_table_rows_,
+                         (double) ple_table_bytes_ / 1073741824.0, ple_direct_ ? "direct" : "mmap");
+        }
         has_ple_ = true;
+    } else if (!opt_.ple_gguf.empty()) {
+        throw std::runtime_error("--ple-gguf: this model has no PLE n-gram table");
     }
 
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
