@@ -420,6 +420,100 @@ void test_qsa_kernels(std::mt19937& rng) {
     std::printf("PASS qsa_kernels (cross-batch pool>16, score, radix top-k, split+batch sparse GQA)\n");
 }
 
+// The tiled prompt scoring kernel against the warp-per-block one, bit for bit: idx_dim 128, 1 to 4 heads, 16 to 300
+// rows, block counts that are not a multiple of the tile, rows whose visible blocks end inside a tile (-INFINITY).
+void test_qsa_score_bits(std::mt19937& rng) {
+    const int idx_dim = 128, idx_block = 4;
+    int checked = 0, differ = 0;
+    struct Case { int heads, rows, max_b; long long pos; };
+    const Case cases[] = {{4, 16, 64, 252}, {4, 40, 1037, 4000}, {4, 300, 777, 2900}, {1, 33, 130, 400}, {3, 97, 2051, 8100}};
+    for (const Case& cs_ : cases) {
+        const int stride = cs_.max_b + 3;
+        auto q = rand_vec((size_t) cs_.rows * cs_.heads * idx_dim, rng, 1.0f);
+        auto pool = rand_vec((size_t) cs_.max_b * idx_dim, rng, 1.0f);
+        float *d_q, *d_pool, *d_sc;
+        ck(cudaMalloc(&d_q, q.size() * 4), "m");
+        ck(cudaMalloc(&d_pool, pool.size() * 4), "m");
+        ck(cudaMalloc(&d_sc, (size_t) cs_.rows * stride * 4), "m");
+        ck(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_pool, pool.data(), pool.size() * 4, cudaMemcpyHostToDevice), "c");
+        std::vector<float> a((size_t) cs_.rows * stride), b(a.size());
+        for (const bool tiled : {true, false}) {
+            q4_qsa_score_tiled(tiled);
+            ck(cudaMemset(d_sc, 0x7f, a.size() * 4), "z");
+            q4_qsa_score(d_q, d_pool, d_sc, stride, cs_.max_b, cs_.heads, idx_dim, idx_block, cs_.pos, cs_.rows,
+                         nullptr, nullptr);
+            ck(cudaDeviceSynchronize(), "qsa_score");
+            ck(cudaMemcpy((tiled ? a : b).data(), d_sc, a.size() * 4, cudaMemcpyDeviceToHost), "c");
+        }
+        q4_qsa_score_tiled(true);
+        for (int t = 0; t < cs_.rows; ++t)
+            for (int k = 0; k < cs_.max_b; ++k, ++checked)
+            {
+                const bool d = std::memcmp(&a[(size_t) t * stride + k], &b[(size_t) t * stride + k], 4) != 0;
+                if (d && differ < 6) std::fprintf(stderr, "  case h%d r%d: t %d b %d tiled %.9g old %.9g\n", cs_.heads, cs_.rows, t, k, a[(size_t) t * stride + k], b[(size_t) t * stride + k]);
+                differ += d;
+            }
+        cudaFree(d_q); cudaFree(d_pool); cudaFree(d_sc);
+    }
+    if (differ != 0) {
+        std::fprintf(stderr, "FAIL qsa_score_bits: %d of %d scores differ from the warp-per-block kernel\n", differ, checked);
+        std::exit(1);
+    }
+    std::printf("PASS qsa_score_bits (tiled prompt scoring: %d scores, the warp-per-block kernel's bits)\n", checked);
+}
+
+// The coalesced top-k against the per-thread-range one, bit for bit: counts and selected cells, with scores of few
+// distinct values (ties at the threshold), -INFINITY, NaN, rows that see fewer blocks than the selection keeps.
+void test_qsa_topk_bits(std::mt19937& rng) {
+    const int idx_block = 4, top_blocks = 512, rows = 48;
+    int checked = 0, differ = 0;
+    for (const int max_b : {600, 2051, 9001}) {
+        const int sel_cap = top_blocks * idx_block + idx_block;
+        const long long pos = (long long) max_b * idx_block - rows - 3;
+        std::vector<float> sc((size_t) rows * max_b);
+        for (int r = 0; r < rows; ++r)
+            for (int b = 0; b < max_b; ++b) {
+                float v;
+                const int mode = r % 4;
+                if (mode == 0) v = std::normal_distribution<float>(0.f, 1.f)(rng);
+                else if (mode == 1) v = (float) (rng() % 7) * 0.25f;
+                else if (mode == 2) v = (float) (rng() % 3);
+                else v = (rng() % 50 == 0) ? -INFINITY : (rng() % 97 == 0 ? NAN : (float) (rng() % 40));
+                sc[(size_t) r * max_b + b] = v;
+            }
+        float* d_sc;
+        int32_t *d_sel, *d_cnt;
+        ck(cudaMalloc(&d_sc, sc.size() * 4), "m");
+        ck(cudaMalloc(&d_sel, (size_t) rows * sel_cap * 4), "m");
+        ck(cudaMalloc(&d_cnt, rows * 4), "m");
+        ck(cudaMemcpy(d_sc, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice), "c");
+        std::vector<int32_t> sa((size_t) rows * sel_cap), sb(sa.size()), ca(rows), cb(rows);
+        for (const bool coal : {true, false}) {
+            q4_qsa_score_tiled(coal);
+            ck(cudaMemset(d_sel, 0xff, sa.size() * 4), "z");
+            q4_qsa_topk(d_sc, max_b, d_sel, sel_cap, d_cnt, top_blocks, idx_block, pos, rows, nullptr);
+            ck(cudaDeviceSynchronize(), "qsa_topk");
+            ck(cudaMemcpy((coal ? sa : sb).data(), d_sel, sa.size() * 4, cudaMemcpyDeviceToHost), "c");
+            ck(cudaMemcpy((coal ? ca : cb).data(), d_cnt, rows * 4, cudaMemcpyDeviceToHost), "c");
+        }
+        q4_qsa_score_tiled(true);
+        for (int r = 0; r < rows; ++r) {
+            ++checked;
+            bool d = ca[r] != cb[r];
+            for (int j = 0; !d && j < ca[r] && j < sel_cap; ++j) d = sa[(size_t) r * sel_cap + j] != sb[(size_t) r * sel_cap + j];
+            if (d && differ < 4) std::fprintf(stderr, "  topk max_b %d row %d differs (count %d / %d)\n", max_b, r, ca[r], cb[r]);
+            differ += d;
+        }
+        cudaFree(d_sc); cudaFree(d_sel); cudaFree(d_cnt);
+    }
+    if (differ != 0) {
+        std::fprintf(stderr, "FAIL qsa_topk_bits: %d of %d rows differ from the per-thread-range kernel\n", differ, checked);
+        std::exit(1);
+    }
+    std::printf("PASS qsa_topk_bits (coalesced top-k: %d rows, the per-thread-range kernel's selection)\n", checked);
+}
+
 // The eight-heads-a-KV-head batch instance (q4_qsa_attend_batch_kernel<.., 8, true>) against the general one it stands
 // in for (q4_qsa_attend_g8(false)), bit for bit: FP16 and Q8_0 caches, head dims 128 and 256, 40 rows (the batch path),
 // selections of 1, 63, 64, 65, 2,051 cells and random counts, cells repeated and out of order.
@@ -2702,6 +2796,8 @@ int main() {
     test_ple_kernels(rng);
     test_qsa_kernels(rng);
     test_qsa_g8_bits(rng);
+    test_qsa_score_bits(rng);
+    test_qsa_topk_bits(rng);
     test_gdn_sigmoid(rng);
     test_gdn_decode_fused(rng, st);
 #if !defined(STRATA_GPU_METAL)

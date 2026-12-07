@@ -113,6 +113,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
 /// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
 /// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
 void q4_qsa_attend_g8(bool on);
+void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the warp-per-block one, for tests
 
 // ---- 4. MTP (blk.40) Input Fusion ----
 
