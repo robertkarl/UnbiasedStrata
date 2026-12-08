@@ -1,0 +1,1755 @@
+// src/poly/engine.hpp - the engine that runs a model from its GGUF.
+//
+// The engine reads the GGUF in place, in one file or in the numbered files of a split one.  Everything but the
+// routed experts goes to VRAM; as many routed experts as fit go there too, and the rest are computed on the CPU
+// from the mapped file while the GPU does its share.
+//
+// Engine is what every architecture shares.  An architecture is a class derived from it (glm5next.hpp, qwen35.hpp,
+// gemma4.hpp) that reads the model's shape, loads a layer's weights and composes a layer from the kernels;
+// Engine::open() picks it by the file's general.architecture.
+//
+// On several cards (Options::layer_split) each card has an engine of its own for a run of the layers, with their
+// weights, caches, state and expert cache, and the last one has the output and the draft block.  The first one is
+// the one the caller holds: it runs its layers, hands the rows of the residual on to the next one through host
+// memory, and the next one goes on from them.
+#pragma once
+
+#include "cpu_experts.hpp"
+#include "host_res_alloc.hpp"
+#include "strata/poly/kernels.hpp"
+#include "strata/poly/vram_budget.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace strata {
+struct TensorInfo;
+struct MetaValue;
+class GgufFile;
+}
+
+namespace strata::poly {
+
+class Shards;
+struct Likeliest;
+struct PoolClassPlan;
+
+/// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
+/// The rows they hold are as they were, so a caller can end the answers that needed more and go on.
+struct KvFull : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+/// The attention caches' storing format, opt-in via --kv.  q8_0 is ggml's blocks (one fp16 scale a 32-value
+/// block of int8 codes) and reads them back element by element; int8 is the same rule with the codes and the
+/// deltas in two arrays, which a reader can take four codes to a load, and int8k keeps only the keys' side
+/// quantized.  q8_0 is qwen35moe's; int8 and int8k are Gemma 4's - the two readers are not the same arithmetic,
+/// so a model has one or the other rather than a choice between them.  Auto is resolved from model
+/// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
+/// 2's: E4M3 codes and a float scale a head and row.  nvfp4 is Qwen4's native unrotated NVFP4-G16 (E2M1 4-bit values
+/// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
+
+struct Options {
+#if defined(STRATA_GPU_METAL)
+    bool metal_optimize = true;
+    bool metal_balanced = true;
+#endif
+    std::string model;
+    std::vector<std::string> shards;  ///< --shard PATH (repeatable): further GGUF files of the
+                                      ///< model, for renamed or metadata-stripped splits
+    int max_context = 8192;
+    int threads = 0;              ///< 0: the CPUs this process may use
+    std::string pin_workers;      ///< the CPU threads' CPUs: "" or "off" none (the system places them), "auto"
+                                  ///< (worker_cpu_order()), or a list such as "2,4,6-9" (STRATA_POLY_PIN_WORKERS,
+                                  ///< --pin-workers; Linux)
+    int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
+    bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
+                                  ///< attention caches trade pieces of it and nothing is given back to the card; the
+                                  ///< reserve above is then the margin left outside it (needs VMM)
+    std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
+    bool gpu_experts = true;
+    bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
+    // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM
+    // that the expert cache, and so decoding, does without.
+    int prompt_batch = 1024;      ///< prompt tokens one eval() takes; the scratch is about 1.4 MiB of VRAM a token
+    int stage_mib = 0;            ///< the buffer the experts that are not cached pass through, never more than a
+                                  ///< layer's experts take; 0: 128 where a read can widen it (stage_read_mib) on
+                                  ///< CUDA, else 2048, about what a layer of Q2_K experts leaves out of the cache
+    int stage_read_mib = -1;      ///< a read of several calls: the staging buffer grows to this, at most what a
+                                  ///< layer's experts take, with VRAM the expert cache lends it until the read is
+                                  ///< done (end_read()), so that each layer's experts are copied once a read, not
+                                  ///< once a call; 0 (or no more than stage_mib): never; below 0: 2048 with the
+                                  ///< 128 MiB default of stage_mib, else never
+    bool stage_ring = false;      ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
+                                  ///< the copy of a round (and of the next layer's first) goes on while the round before
+                                  ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
+                                  ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; off: as before)
+    bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
+                                  ///< wide while the read lasts, and a layer's experts go to one half while the next
+                                  ///< layer's are copied into the other, so the bus does not wait for the host to
+                                  ///< reach the next layer (STRATA_POLY_STAGE_NEXT=1, --stage-next 1; off: as before)
+    int stage_ahead = 1024;       ///< from this many tokens, a call routes to most of a layer's experts, and the
+                                  ///< ones that are not cached start their copy before the layer has routed; in a
+                                  ///< read of several calls and this many tokens every call does; 0: never.  Under
+                                  ///< it a call copies only the experts it routes to, which with 8 GB of VRAM was
+                                  ///< the faster of the two up to about 1,000 tokens
+    float cpu_share = -1;         ///< of the experts outside VRAM that such a call routes to, the share the CPU
+                                  ///< computes while the others are copied: the ones the fewest tokens chose;
+                                  ///< below 0: as the two took the time between them; 0: none
+    int expert_swaps = -1;        ///< experts on their way into the cache at a time while an answer is written, each
+                                  ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded;
+                                  ///< -1: Engine::default_swaps() (64; Inkling 2: 128 on CUDA/HIP)
+    int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
+                                  ///< the ones used most lately are read into it from the files; the others are left
+                                  ///< to the file cache, which gives them to whatever needs the memory, and come back
+                                  ///< from it or the disk when a token routes to them.  -1: all of them; below
+                                  ///< that, all of them when they fit in the RAM that is free, else a budget
+    bool lock_experts = false;    ///< the experts outside VRAM kept in RAM, so the system cannot give it to another
+                                  ///< program: copied into the pinned mirror (Engine::build_mirror()), or where there
+                                  ///< is none, their pages in the file locked (Linux: up to ulimit -l)
+    bool cold_lut = false;        ///< repack RAM-resident cold experts to T-MAC bit-plane LUT format (--cold-lut)
+    bool cold_q2_lut = false;     ///< quantize and repack RAM-resident cold experts to 2-bit T-MAC LUT (--cold-q2-lut)
+    bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
+    bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
+    bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
+                                  ///< so; false: for the whole context at load, as the expert cache gets the rest
+    int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
+    bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
+    int basinkv_resident = 2048;  ///< BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; --basinkv-resident N)
+    int basinkv_cap = 8;          ///< BasinKV max cold blocks admitted per KV head per step (1..64; --basinkv-cap N)
+    std::string basinkv_index = "quest";    ///< BasinKV GPU block summary index: "quest" or "sphere" (--basinkv-index)
+    std::string basinkv_kv_quant = "int8";  ///< BasinKV pinned host KV format: "int8" or "wht_int4" (--basinkv-kv-quant)
+    float basinkv_alpha = -1.f;   ///< BasinKV Quest shrunk-box radius weight in [0, 1]; < 0: auto (0.25 if D>=256 else 1.0)
+    float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
+    bool ple_direct = false;      ///< --ple-direct (opt-in, not Metal): a qwen4exp PLE n-gram table read row by row from
+                                  ///< disk through the Direct row reader (the Flash Next engine's own); by default the
+                                  ///< table is mapped on host, as before
+    std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
+                                  ///< GGUF instead of the model's shards (format and width read from the file)
+    bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
+#if defined(STRATA_GPU_METAL)
+    KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
+#else
+    KvFmt kv_format = KvFmt::kFp16;   ///< the K and V caches' format; fp16 by default (byte-identical path)
+#endif
+    int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
+                                  ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
+    bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
+    int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
+                                  ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    std::string draft_vocab_file; ///< opt-in curated draft vocabulary file (raw little-endian int32 token IDs, e.g.
+                                  ///< terminal/data/draft_vocab.bin; qwen4exp); empty = off (byte-identical default)
+    bool draft_head_q4 = false;   ///< opt-in 4-bit (Q4_0) draft LM head copy (qwen4exp, CUDA/HIP; target head untouched)
+    std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
+                                  ///< for an architecture that guesses with a model of its own, that model's file
+    int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
+                                  ///< further (the router's first choice is 0) is left out (--tail-skip,
+                                  ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
+    int defer_rank = -1;          ///< opt-in Expert Deferral (--defer-rank, STRATA_DEFER_RANK): a routed expert outside
+                                  ///< VRAM whose min rank across the decode/verify call is >= defer_rank is computed
+                                  ///< asynchronously on the CPU while the card advances and merged at the next MoE step
+                                  ///< (-1: off, byte-identical; 0: defer all CPU misses; last MoE step never defers)
+    int route_top = 0;            ///< a token's routed experts from this place on (the router's first choice is 0) are
+                                  ///< left out, in VRAM or not, where the host routes (--route-top); 0: none is
+    float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
+                                  ///< this share of its token's experts' weight, for every token of the call, is left
+                                  ///< out (--skip-weight); 0: tail_skip decides
+    std::string attn_requant;     ///< Inkling 2: its attention's six matrices quantized again to this type at load
+                                  ///< (q4_0, q5_0, q5_k, q6_k or iq4_nl; --attn-requant); empty: the file's types
+    bool loop_bf16 = false;       ///< Inkling 2: its loop controllers' matrices in BF16, not the file's F32 (--loop-bf16)
+    float loopcd_hidden = 0.f;    ///< Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit, 0..1 (0 = off)
+    bool loopcd_set = false;      ///< true when --loopcd-hidden was explicitly supplied (lets 0 override adapter default)
+    std::string loop_adapter;     ///< Qwen4: opt-in Looped Qwen4 sidecar path (dir or .safetensors; empty = off)
+    int loop_passes = 0;          ///< Qwen4: override loop pass count T (--loop-passes / --loop-depth; 0 = adapter default)
+    std::string loopcd_ref;       ///< Qwen4: LoopCD-Hidden reference ("first" or "prev"; empty = adapter default)
+    int prompt_int8 = -1;         ///< Inkling 2: its prompt products on the int8 tensor cores, as on Ampere, on Turing and
+                                  ///< AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing off, AMD on);
+                                  ///< 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
+    float cache_bias = 0;         ///< a token's few-at-a-time routing adds this to the score of each expert in VRAM
+                                  ///< before it picks its experts; their weights stay the router's own
+                                  ///< (--cache-bias, qwen35moe and inkling2_loop, route_cached()); 0: the router's own
+                                  ///< picks
+    int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
+                                  ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
+    int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
+    std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
+                                  ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
+                                  ///< empty, or one device: the current card alone
+    int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
+                                  ///< step()); 0: one sequence
+    bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
+};
+
+/// A thing a model's file may call by other names than the engine does: converters differ.
+struct Names {
+    const char* name;
+    const char* other[2];
+};
+
+/// A tensor in VRAM in its GGUF form.  n_in is the contiguous axis.
+struct Dev {
+    void* p = nullptr;
+    uint32_t type = 0;
+    int n_in = 0, n_out = 0;
+    float scale = 1.0f;   ///< on the product: an NVFP4 matrix's global scale (Engine::global_scale())
+};
+
+/// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
+struct Layer {
+    bool moe = false;
+    bool mmq = false;     ///< the card has MMQ tiles for its routed experts' types (Engine::batched())
+    bool fixed = false;   ///< one token's launches can be recorded and replayed for the next ones (eval()): they
+                          ///< are the same for every token, or read the position on the card (Engine::at_)
+    Dev attn_norm, ffn_norm;   ///< the norms ahead of the attention and of the FFN
+    // MoE
+    Dev gate_inp, sh_gate, sh_up, sh_down;
+    const uint8_t* exp_gate = nullptr;  ///< n_expert experts back to back, in the mapped file
+    const uint8_t* exp_up = nullptr;
+    const uint8_t* exp_down = nullptr;
+    uint32_t gu_type = 0, d_type = 0;
+    size_t gu_bytes = 0, d_bytes = 0;  ///< one expert's gate (or up), and its down
+    size_t gu_stride = 0;              ///< from an expert's gate to the next one's: twice gu_bytes in a file that
+                                       ///< keeps an expert's gate and up in one tensor
+    // up's own format (issue 103: IsValorum's NanoPlus files quantize gate and up differently); in every other file
+    // these equal gu_type, gu_bytes and gu_stride, and nothing about the layer changes
+    uint32_t u_type = 0;
+    size_t u_bytes = 0, u_stride = 0;
+    bool mixed() const { return u_type != gu_type; }
+    size_t gu2() const { return gu_bytes + u_bytes; }   ///< an expert's gate and up: where its down starts in a slot
+    size_t gu_step = 0;   ///< from a staged expert's gate|up to the next one's: gu2(), and in a mixed layer whole
+                          ///< blocks of both types, since MMQ takes the stride in blocks (Mmq::mul)
+    // NVFP4 experts converted from NVIDIA's checkpoints: each expert's global scale of gate, up and down (the
+    // GGUF's ffn_*_exps.scale), on the card and here; none in any other file
+    Dev s_gate, s_up, s_down;
+    std::vector<float> h_s_gate, h_s_up, h_s_down;
+    std::vector<uint8_t*> slot;        ///< per expert: gate | up | down in VRAM, or null
+    size_t slot_bytes = 0;             ///< from a slot of the layer to the one behind it: whole blocks of both types
+    std::vector<int32_t> ahead;        ///< experts a full prompt batch stages before it routes
+    int trade = -1;                    ///< layers with the same number can take each other's slots: same size
+    int8_t card = -1;                  ///< a few tokens' experts routed and found on the card (moe_card()): 1 yes,
+                                       ///< 0 no (the architecture routes this layer on the host), -1 not tried
+    // What a call of a few tokens hands the card, recorded (Engine::run()): by the call's tokens, and the head
+    // also by Engine::head_key()
+    std::vector<void*> heads;          ///< up to the router
+    std::vector<void*> shared;         ///< the shared expert
+    std::vector<void*> tail;           ///< after the experts
+    std::vector<void*> card_moe;       ///< the routed experts, routed on the card (moe_card())
+    /// the head of step()'s rows in one call (Engine::batch_heads()): by the rows, their sequences and head keys
+    std::map<std::vector<int>, void*> rows_heads;
+    /// the tail of step()'s rows in one call, where it reads them too (Engine::tail_by_rows()): by the rows, their
+    /// sequences and the tail key
+    std::map<std::vector<int>, void*> rows_tails;
+};
+
+/// A routed expert is run from the VRAM cache or on the CPU when tokens come a few at a time, as an answer's do
+/// (gpu_experts, cpu_experts), and in a prompt batch from the cache or the staging buffer (batch_*).
+struct Stats {
+    int64_t tokens = 0, gpu_experts = 0, cpu_experts = 0, batch_cached = 0, batch_staged = 0;
+    int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
+    int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip
+    int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
+    int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
+    int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
+    int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
+    int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
+    double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
+};
+
+/// The most likely token of n logits: the first of the largest.
+int most_likely(const float* logits, int n);
+
+/// Compile-time and runtime ABI layout fingerprint shared across engine.cpp, main.cpp, and every Engine subclass TU.
+/// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
+/// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
+/// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
+constexpr uint32_t kPolyEngineAbiRev = 5;
+
+struct PolyOptionsAbiLayout {
+    size_t opt_size;
+    size_t kv_off;
+    size_t draft_off;
+    size_t draft_model_off;
+    size_t attn_requant_off;
+    size_t batch_off;
+};
+
+struct PolyEngineAbiLayout {
+    PolyOptionsAbiLayout opt;
+    size_t layer_size;
+    size_t stats_size;
+    size_t eng_size;
+    size_t eng_opt_off;
+    size_t eng_dg_off;
+    size_t eng_split_off;
+};
+
+class Engine;
+
+template <size_t OptSize, uint32_t Rev>
+void verify_poly_options_abi(const PolyOptionsAbiLayout& tu_layout, const char* tu_name);
+
+template <size_t OptSize, size_t LayerSize, size_t StatsSize, size_t EngSize, uint32_t Rev>
+void verify_poly_engine_abi(const Engine* self, const PolyEngineAbiLayout& tu_layout, const char* tu_name);
+
+inline PolyOptionsAbiLayout poly_options_abi_layout(const Options& o) noexcept {
+    const char* const base = reinterpret_cast<const char*>(&o);
+    return {
+        sizeof(Options),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.kv_format) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.draft) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.draft_model) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.attn_requant) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&o.batch) - base),
+    };
+}
+
+inline void check_options_abi(const Options& o, const char* tu_name) {
+    verify_poly_options_abi<sizeof(Options), kPolyEngineAbiRev>(poly_options_abi_layout(o), tu_name);
+}
+
+class Mmq;
+class ExpertCard;
+
+/// A piece of Engine's pinned mirror of the experts outside VRAM: the process's own memory pinned by
+/// cudaHostRegister(), or cudaMallocHost()'s.
+struct MirrorPiece {
+    uint8_t* base = nullptr;
+    size_t bytes = 0;
+    bool registered = false;
+};
+
+/// A picture in a sequence: n rows that stand where n tokens would, each the vision encoder's output for a patch,
+/// as wide as a token's embedding.  The patches come line after line, nx to a line.
+struct Image {
+    int64_t at = 0;   ///< the sequence's row its first one takes
+    int n = 0, nx = 0;
+    const float* rows = nullptr;
+};
+
+class Engine {
+public:
+    Engine();
+    virtual ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    /// The engine of the architecture the model file names, loaded.  Throws std::runtime_error, as do eval and
+    /// the other calls that touch the device.
+    static std::unique_ptr<Engine> open(const Options& o);
+    void load(const Options& o);
+
+    int n_vocab() const { return n_vocab_; }
+    virtual int unpadded_vocab() const { return next_ ? next_->unpadded_vocab() : n_vocab_; }
+    /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
+    /// token, so the rare tokens may be left out, where the vocabulary has the common ones first.
+    int draft_rows() const {
+        const int v = opt_.draft_vocab >= 0 ? opt_.draft_vocab : guess_vocab();
+        return v > 0 ? std::min(v, n_vocab_) : n_vocab_;
+    }
+    int n_embd() const { return n_embd_; }
+    int max_context() const { return opt_.max_context; }
+    int threads() const { return workers_ ? workers_->threads() : 0; }
+    /// fn(0..n-1) on the CPU threads, returning when all are done (Workers::run()); fn must not throw.
+    void on_threads(int n, const std::function<void(int)>& fn) {
+        if (workers_) workers_->run(n, fn);
+        else for (int i = 0; i < n; ++i) fn(i);
+    }
+    /// The NUMA node the CPU threads were kept on, and the share of the experts' pages it holds; -1: no node chosen.
+    int numa_node() const { return node_; }
+    double numa_share() const { return node_share_; }
+    int64_t pos() const { return pos_; }
+    int64_t meta_u(const char* key, int64_t fallback) const;
+    /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
+    /// without tensors.
+    std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
+    /// --kv as load() settled it, as a number: a session file is bound to it.
+    int kv_format() const { return (int) opt_.kv_format; }
+    /// What --kv asked for, in the two short forms an architecture's code reads: the int8 codes/delta cache
+    /// (both sides, or the keys' side alone under int8k).
+    bool int8() const { return opt_.kv_format == KvFmt::kInt8 || opt_.kv_format == KvFmt::kInt8K; }
+    bool int8k() const { return opt_.kv_format == KvFmt::kInt8K; }
+
+    /// Forget the sequence.
+    void reset();
+    /// STRATA_FREEZE_EXPERTS: lift the freeze for the caller's own cache change (the serve VRAM
+    /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
+    void unfreeze_experts();
+    void refreeze_experts();
+    /// The most tokens one eval() takes.
+    int max_rows() const { return rows_; }
+    /// Feed n tokens from position pos().  With want_logits, logits() then holds the scores of the token after the
+    /// last one.
+    void eval(const int32_t* tokens, int n, bool want_logits);
+    void eval_all_logits(const int32_t* tokens, int n,
+                         const std::function<void(int off, int count, const float* block)>& on_slice);
+    const float* logits() const { return next_ ? next_->logits() : h_logits_; }
+    /// Feed n tokens of a prompt, none of them a picture's row, as eval() without logits would in calls of
+    /// max_rows(): the same tokens a call.  With experts outside the cache it is faster than those calls, the
+    /// more the more of them n is; under stage_ahead tokens it makes those calls.  The result is the calls' own
+    /// bit for bit, but for a call of fewer than stage_ahead tokens beside others: its experts' sums are split as a
+    /// larger call's, not as on its own.
+    ///
+    /// A mark is a place inside the read where the caller would have stopped between two calls: `at` of the
+    /// read's tokens come before it.  The calls end there as they would have, and `state`, when it is not null,
+    /// gets what save_state() gives at that place.  The marks rise, each above 0 and below n.
+    struct Mark {
+        int at;
+        uint8_t* state;
+    };
+    int max_read() const { return read_rows_; }
+    /// `turn`, when given, is asked each time the read's tokens are through one more layer (or, where the read
+    /// is its calls one by one, through one more call), with how many of how many that is.  False gives the read
+    /// up: read() returns false, and what the engine holds from pos() on is spoiled, its recurrent state and a
+    /// window layer's rows among it.  The caller goes back to a state saved before (load_state()) or resets.
+    ///
+    /// `co`: prompts of other sequences read in the same pass (Strata's BCO), each from its sequence's row 0 (reset
+    /// it first): their calls go through each layer beside the read's own, so the experts a layer copies through
+    /// VRAM serve them all, and through the routed experts together (layer_pack()).  Text only, one card, and a
+    /// read longer than a call (co_reads()).  Their sequences are at their n after it.
+    struct CoRead {
+        int seq;
+        const int32_t* tokens;
+        int n;
+    };
+    bool co_reads() const { return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
+    bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
+              const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
+    /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
+    /// buffer.  window() and step() do it too, if the caller has not.
+    void end_read();
+
+    /// Whether the architecture reads pictures.
+    virtual bool sees() const { return false; }
+    /// The pictures of the sequence, in its order, in place of the ones set before.  eval() reads a row that lies
+    /// in one from the picture and not from its token, so their rows must stay where they are while tokens are
+    /// read.  A sequence that is come back to must get the pictures it was read with.
+    void images(const Image* im, int n);
+    /// Of m rows from row `at`, how many the next eval() takes.  An architecture whose pictures' rows see each
+    /// other takes a picture in a call of its own, which can be more than m.
+    virtual int64_t whole(int64_t at, int64_t m) const { (void) at; return m; }
+
+    /// Guessed tokens.  window() feeds t tokens from pos(): the first is the one that is known, each of the others a
+    /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
+    /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
+    /// What a kept token computed is what eval() would have computed for it.
+    int max_window() const { return opt_.window; }
+    void window(const int32_t* tokens, int t);
+    const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
+    /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
+    /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
+    /// a step() takes it back.  picked() is the token either way.
+    void step_picks() { step_picks_ = !next_; }
+    int32_t picked(int i) const;
+    /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
+    /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
+    /// copy and to search a token).  On a layer split the last card picks: it has the logits.
+    void eval_picks() {
+        if (next_) next_->eval_picks();
+        else eval_picks_ = true;
+    }
+    void keep(int n);
+
+    /// Some files carry a block that guesses ahead: one layer that takes a token and the model's output for the
+    /// token before it, and gives what the model would likely say after the token.  drafts(): it is there and runs.
+    /// draft(token, 0, &p) takes the token at pos(), picked and not fed yet, and returns the guess at the one after
+    /// it; draft(guess, i, &p) for i = 1, 2, ... then guesses on from the i-th guess, with the block's own output
+    /// in the model's place.  p is the probability the block gives what it returns.  pos() + i must be inside the
+    /// context.  logits() is left alone.  An architecture may guess with a small model of its own instead of a
+    /// block (draft_step()); the calls are the same.  A model trained to guess a block of tokens at once may guess
+    /// them itself (block_mask(), under STRATA_BLOCK_GUESS=1): draft(token, 0, &p) makes a window's guesses in one
+    /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
+    /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
+    /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
+    bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
+    /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
+    bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
+    /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
+    void fuse_draft_next() { fuse_draft_ = true; }
+    virtual bool can_fuse_draft() const { return false; }
+    virtual int draft_block_cap() const { return opt_.window; }
+    bool fused_draft_ready() const { return fused_draft_ready_; }
+    void clear_fused_draft() { fused_draft_ready_ = false; }
+    int block_drafts() const { return block_n_; }
+    int32_t block_token(int i) const { return h_block_[i].token; }
+    float block_prob(int i) const { return h_block_[i].prob; }
+    /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
+    /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
+    int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }
+    int32_t draft(int32_t token, int i, float* prob);
+    /// Whether a call since the last time this was asked recorded launches for replaying, which takes far longer
+    /// than the call does afterwards: its time says nothing of the calls to come.
+    bool took_record() {
+        const bool later = next_ && next_->took_record();
+        return std::exchange(recorded_, false) || later;
+    }
+
+    // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
+    // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
+    // On several cards: the first card's part, then the next one's.
+    size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
+    size_t row_bytes() const { return card_row_bytes() + (next_ ? next_->row_bytes() : 0); }
+    /// The bytes of the mapped files that the cards' expert caches hold, on every card.
+    size_t cached_file_bytes() const;
+    size_t covering(int pct) const;
+    /// The recurrent state at pos(), state_bytes() long.
+    void save_state(uint8_t* dst);
+    /// Back to position `pos` with the recurrent state it had there.  The rows before pos must be the sequence's.
+    void load_state(const uint8_t* src, int64_t pos);
+    /// The rows of positions [first, first + n), n * row_bytes() long: layer after layer, a layer's rows together.
+    void save_rows(int64_t first, int64_t n, uint8_t* dst);
+    /// Rows [first, first + n) out of what save_rows wrote for [from, from + count).
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
+
+    const Stats& stats() const;
+    /// Between requests, and once after the load: of the experts the card has, the pages of the half used most
+    /// lately leave this process's working set (after the load only under Options::ram_experts_mib), and so do the
+    /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
+    /// is given back.
+    void trim();
+    int cached_experts() const { return cached_ + (next_ ? next_->cached_experts() : 0); }
+    /// The RAM held for the experts outside VRAM, in MiB, as load() settled Options::ram_experts_mib (-1: all of
+    /// them), and those experts' GiB.
+    int64_t ram_experts_mib() const { return opt_.ram_experts_mib; }
+    double outside_gib() const { return double(outside_bytes_) / double(1ull << 30); }
+    bool cold_lut_active() const { return !cold_lut_entries_.empty(); }
+    int cold_lut_experts() const { return cold_lut_count_; }
+    double cold_lut_gib() const { return double(cold_lut_bytes_) / double(1ull << 30); }
+    double cold_lut_orig_gib() const { return double(cold_lut_orig_bytes_) / double(1ull << 30); }
+    double cold_lut_repack_s() const { return cold_lut_repack_s_; }
+    bool cold_lut_q2() const { return opt_.cold_q2_lut; }
+    int total_experts() const { return n_moe_ * n_expert_ + (next_ ? next_->total_experts() : 0); }
+    double cached_gib() const { return double(exp_at_) / double(1ull << 30) + (next_ ? next_->cached_gib() : 0); }
+    /// The cache as load() filled it, which is as large as resize_cache() makes it again.
+    int full_experts() const { return full_cached_ + (next_ ? next_->full_experts() : 0); }
+    double full_gib() const { return double(full_bytes_) / double(1ull << 30) + (next_ ? next_->full_gib() : 0); }
+    /// The VRAM the cache was last sized to leave free, and what is free now, in MiB: on several cards, the
+    /// first card's reserve and the least that one of them has free.
+    int reserve_mib() const { return reserve_mib_; }
+    int64_t vram_free_mib() const;
+    /// The expert cache sized again, to leave `mib` of VRAM free (below 0: what load() left), and filled with the
+    /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
+    /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
+    void resize_cache(int mib);
+    /// Between requests: the cache gives up VRAM when little is free, and takes VRAM that came free (see the
+    /// definition for how much stays free).  True when it changed.
+    bool mind_vram();
+    /// At a request's start, the engine at the furthest point of its `end` tokens it could come back to: the
+    /// attention caches give back the rows past `end` that the request before did not reach either.  One long
+    /// request leaves them grown, and the expert cache would stay that much smaller for every request after it.
+    /// Returns the bytes given back, which mind_vram() hands to the expert cache.
+    size_t trim_kv(int64_t end);
+    void save_profile() const;
+    /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
+    /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
+    void set_host_min_free_bytes(uint64_t bytes);
+    void note_host_ram_ok();
+    size_t shrink_host_ram();
+
+    /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
+    /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
+    /// is and goes on with sequence s where it was left.  Not between window() and keep().
+    int sequences() const { return (int) seqs_.size(); }
+    int bound() const { return bound_; }
+    void bind(int s);
+    /// One token for each of n sequences, together: tokens[i] fed to sequence seqs[i] at its position, as eval()
+    /// with logits would on its own.  logits_of(i) then holds the scores of what follows tokens[i].  The sequences
+    /// differ; none of them has pictures past its position.  The bound sequence stays bound.
+    void step(const int* seqs, const int32_t* tokens, int n);
+    /// step() with guesses (Options::batch_mtp, after Basalt's and Strata's --batch-mtp): where guesses[i] is a token,
+    /// it goes into sequence seqs[i] after tokens[i], at the next position, as a window's second token.  The rows
+    /// are each sequence's in turn, its token and then its guess, and logits_of(r) holds row r's scores.  Each
+    /// sequence's model output rows are left for its draft block.  The positions stay where they were until
+    /// keep_step().
+    void step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses);
+    /// After step() with guesses: sequence seqs[i] of that step keeps kept[i] of its rows (1, or 2 with its guess),
+    /// as keep() keeps a window's, and its draft block's rows for them are written.
+    void keep_step(const int* kept);
+    /// draft(tokens[i], 0, &p) for each sequence seqs[i] at its position, in one pass of the draft block: the
+    /// guesses for step() with guesses.
+    void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses);
+    /// Whether step() takes guesses: Options::batch_mtp, a draft block, one card, and an architecture whose
+    /// step() rows can leave the recurrent state after a row (rows_snaps()).
+    bool steps_guesses() const;
+    /// The most rows a step() takes as decode rows: from kStageRows on a call goes the way of a prompt batch, whose
+    /// kernels round otherwise, and a sequence's tokens would no longer be the ones it gets alone.
+    int step_rows_alone() const;
+    /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
+    void copy_seq(int from, int to);
+    /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
+    PolyEngineAbiLayout core_abi_layout() const noexcept;
+    /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
+    /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
+    virtual bool card_cache_bias() const { return false; }
+
+protected:
+    /// Verifies that the caller's translation unit agrees with engine.cpp on Options/Engine sizes and key offsets.
+    void check_tu_abi(const char* tu_name) const;
+    // ---- what an architecture supplies ----
+    /// The model's shape from its metadata: load_shape() for what every architecture has, then its own.
+    virtual void load_geometry() = 0;
+    /// A layer's weights, to VRAM (upload()) or as places in the mapped file (load_moe()).  load() runs the layers
+    /// through twice: begin_pass() is called before each.
+    virtual void load_layer(int il) = 0;
+    virtual void begin_pass() {}
+    /// Throws when the draft block is not one the architecture runs.
+    virtual void check_draft_block() {}
+    /// The weights of what guesses ahead, to VRAM.  The engine's own: the draft block's parts beside its layer.
+    virtual void load_drafter();
+    /// Optional external block drafter (e.g. DFlash2) loaded after dense weights and output_ are resident, before
+    /// block_guess_ and fill_expert_cache().
+    virtual void load_block_drafter() {}
+    /// Lifecycle hooks for external block drafters that track target hidden-state taps across calls.
+    virtual void on_eval_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
+    virtual void on_keep_replay(bool active) { (void) active; }
+    virtual void on_reset() {}
+    /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
+    virtual bool has_output_norm() const { return true; }
+    /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).
+    virtual int draft_h_floats() const { return n_embd_; }
+    /// True when the draft block reads the raw trunk residual r_ (before output_rows) instead of output_rows().
+    virtual bool draft_h_from_residual() const { return false; }
+    /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
+    /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
+    /// The engine's own runs the draft block.
+    virtual void draft_step(int32_t token, int i);
+    /// After draft_step(): the guess and its probability into *out (mapped host memory) on the stream, true where the
+    /// architecture picks them itself (and draft_step() left logits_ alone); false: likeliest() over logits_.
+    virtual bool pick_guess(Likeliest* out) { (void) out; return false; }
+    /// The floats of every recurrent layer's state together.  They are state_'s first.
+    virtual size_t recurrent_floats() const = 0;
+    /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
+    /// ones.  A window then takes more tokens than it has places for their states (snap_tokens()).
+    virtual bool snaps_spread() const { return false; }
+    /// How many of the vocabulary's first tokens hold nearly every token an answer writes; 0: the order says
+    /// nothing of that.
+    virtual int guess_vocab() const { return 0; }
+    /// The token a model trained to guess a block of tokens at once fills the block with after the known one
+    /// (guess_block()); -1: the model is not.  Its layers then run a call of block_pass_ as that block.
+    virtual int block_mask() const { return -1; }
+    /// In a call of block_pass_: what is done to the n tokens' scores at layer il's router, together, before each
+    /// token is routed (route()).
+    virtual void route_block(int il, float* scores, int n) { (void) il, (void) scores, (void) n; }
+    /// The layers' places in state_, and the attention's caches: a row a position.  Only for the layers this
+    /// engine runs (runs()).
+    virtual void alloc_caches() = 0;
+    /// What row_bytes(), save_rows() and load_rows() are for the layers this engine runs.
+    virtual size_t card_row_bytes() const = 0;
+    virtual void save_card_rows(int64_t first, int64_t n, uint8_t* dst) = 0;
+    virtual void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) = 0;
+    /// The scratch of the architecture's own kernels, a fbuf() each, for buf_rows_ tokens.  Called twice: the first
+    /// time only counts.  With two layouts (scratch_layouts()) it is called again at each change of layout, and must
+    /// do nothing but give the buffers their places.
+    virtual void assign_scratch() = 0;
+    /// Whether assign_scratch() may be called again with other buf_rows_, so that the scratch has a layout for a
+    /// few tokens and one for a prompt's batch (use_scratch()).
+    virtual bool scratch_layouts() const { return false; }
+    /// The widest input lin() gets, beside the model's width and the FFNs'.
+    virtual int widest() const = 0;
+    /// The copies of a token's embedding a layer's input starts from.
+    virtual int streams() const = 0;
+    /// Clear any per-call state before run(), step(), or read_groups() starts (or unwinds).
+    virtual void reset_call() {}
+    /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
+    virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// A read's tokens, all of them, before its first call (read(), one sequence at pos_): an architecture may start
+    /// fetching what the calls will need of them.
+    virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
+    virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
+    /// Optional architecture lifecycle hooks (no-op by default; used by opt-in BasinKV).
+    virtual void on_keep_truncate(int64_t new_pos, int kept, int win) { (void) new_pos, (void) kept, (void) win; }
+    virtual void on_after_keep(int64_t new_pos) { (void) new_pos; }
+    virtual bool can_record(int n) const { (void) n; return true; }
+    virtual void on_before_capture() {}
+    virtual void on_end_capture() {}
+    virtual void on_graph_launch() {}
+    /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
+    virtual void on_loaded() {}
+    /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
+    size_t host_ram_available() const;
+    /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
+    size_t pending_cold_expert_ram_bytes() const;
+    /// A layer from its input to its router's copy (a layer without routed experts: to its end).
+    virtual void layer_head(Layer& L, int il, int n) = 0;
+    /// The routed experts' sum (fo_) into the layer's output.
+    virtual void layer_tail(Layer& L, int il, int n) = 0;
+    /// The layer a call runs after layer il's tail: the next one, unless the architecture runs some of its layers
+    /// more than once a token (a looped core).  hi_ or more ends the call's layers.
+    virtual int next_layer(int il) { return il + 1; }
+    /// Whether layer il's current run may defer rank >= defer_rank CPU-missed experts to the next MoE step.
+    /// The last MoE step of a pass must always return false.
+    virtual bool can_defer_step(int il) const;
+    /// Current loop pass index (0 for non-looped architectures), paired with layer index when deferring.
+    virtual int current_pass() const { return 0; }
+    /// Merge deferred CPU expert output `def` (n * n_embd floats, pinned) from (prev_il, prev_pass) at cur_il.
+    virtual void apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n);
+#if !defined(STRATA_GPU_METAL)
+    /// Doorbell merge at cur_il: waits for previous deferred share (seq[2]) and current immediate share (seq[1]),
+    /// merges both, and advances seq[2] = seq[3], seq[3] = 0, seq[1] = 0.
+    virtual void bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n);
+#endif
+    /// Whether read() may take a prompt's calls through a layer together before the next layer.  Not where a call's
+    /// layers keep rows of their own between them, or do not run in order.
+    virtual bool reads_by_layer() const { return true; }
+    /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
+    /// leaves out of a layer (trim_stage()) in place of a whole layer.
+    virtual bool trims_stage() const { return false; }
+    /// Rows a token keeps of its own from one layer run to the next beside its rows of r_ (Inkling 2's residual
+    /// streams).  Where there are any, read() takes a group of calls through each layer run, in the order next_layer()
+    /// gives, with the group's rows and these on the card (read_groups()).  carry_at() points the architecture's
+    /// buffers of them at a call's: carry_rows() blocks of rows_ rows each from `at`, or back at its own with null.
+    virtual int carry_rows() const { return 0; }
+    virtual void carry_at(float* at) { (void) at; }
+    /// The architecture's block i of those rows as they are now (carry_at()), rows_ rows.  On a layer split they cross
+    /// to the next card beside the rows of r_ (carry_out(), carry_in()).
+    virtual float* carried(int i) { (void) i; return nullptr; }
+    /// A token's experts outside VRAM may go to the host's threads through the doorbell (h_bell_): the architecture
+    /// routes on the card (route_card()) and sums a token's experts in moe_card() when moe_sum_later() is false.
+    virtual bool bells() const { return false; }
+    /// Bytes of the model's files the architecture reads straight from disk, with no page cache (Qwen4's PLE n-gram
+    /// table through the Direct reader): they are not RAM the files need, which fill_expert_cache()'s reserve counts.
+    virtual size_t direct_file_bytes() const { return 0; }
+    /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
+    /// accounts for them in RAM-tightness checks.
+    virtual size_t extra_file_bytes() const { return 0; }
+    /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
+    virtual int swap_half() const;
+    /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
+    virtual int default_swaps() const { return 64; }
+    /// What save_layer() writes of layer il that its run under way changes: all of it where a layer runs once a token.
+    virtual void save_run(int il, int64_t pos, uint8_t* dst) { save_layer(il, pos, dst); }
+    /// Optional host hook called before layer_head (including when layer_head is graph-replayed).
+    virtual void prefetch_layer(int il, int n) { (void) il; (void) n; }
+    /// The model's output for `rows` tokens from row `first` of the call, normed: what the output matrix takes.
+    virtual void output_rows(int first, int rows, float* h) = 0;
+    /// A token's experts and their weights from its scores at layer il's router.  `token` is the token the row is
+    /// for, or -1 where it has none (a picture's row, the draft block).  tmp: 2 * n_expert_ floats of scratch.  A
+    /// prompt batch's tokens are routed by several threads at once: it changes nothing of the engine's.
+    virtual void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const = 0;
+    /// route() with Options::cache_bias, for a token that comes a few at a time (moe()): the experts in VRAM (L.slot)
+    /// are favored by F, and the weights stay the router's own.  The engine's is qwen35moe's: F on the scores, and the
+    /// picks weighed as a softmax of their own scores.
+    virtual void route_cached(const Layer& L, int il, const float* scores, int32_t token, int* ids, float* w,
+                              float* tmp);
+    /// card_moe() has put a new set of experts in VRAM on the card (d_slots_), before the call's launches.
+    virtual void slots_moved() {}
+    /// A prompt batch's routing on the card: n tokens' experts and weights from their scores in rl_, n_used_ a token
+    /// into ids and w (on the card), what route() gives them up to the last bits of a weight.  False: the host routes.
+    /// moe_card() routes a few tokens with it too (n < kStageRows), where --cache-bias applies as in route_cached().
+    virtual bool route_card(int il, int n, int32_t* ids, float* w) {
+        (void) il, (void) n, (void) ids, (void) w;
+        return false;
+    }
+    /// The shared expert, into fo_.  It runs on the GPU while the host routes.
+    virtual void moe_shared(const Layer& L, int il, int n) = 0;
+    /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
+    /// empty), for a family whose shared expert is a launch or two that a graph launch costs the host more than.
+    virtual bool shared_recorded() const { return true; }
+    /// True: moe_card() leaves the routed experts' sum (d_ weighted by d_wts_, onto fo_) of a call of n tokens to the
+    /// family, which folds it into what follows (Inkling 2's layer_tail()), and sets moe_left_.  The weights are then
+    /// still to be multiplied by moe_left_scale_[id] where that is set (expert_weights()'s product).
+    virtual bool moe_sum_later(int n) const {
+        (void) n;
+        return false;
+    }
+    bool moe_left_ = false;
+    const float* moe_left_scale_ = nullptr;
+    /// False: nothing on the host reads this call's router scores and experts' input (h_rl_, h_x_), so moe_router()
+    /// leaves them on the card.
+    virtual bool router_rows_to_host(int n) const {
+        (void) n;
+        return true;
+    }
+    bool whole_rec_ = false;   ///< a call's whole pass is being recorded (head, experts and tail of every layer)
+    /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
+    /// experts' input (xn_).
+    virtual void router_scores(const Layer& L, int n);
+    /// router_scores() is lin(gate_inp) on xn_ with xq_: moe_router() may run it beside the next layer's
+    virtual bool plain_router() const { return true; }
+    /// The router (ffn_gate_inp) goes to VRAM as BF16 when its F32 values are all BF16 ones (upload()'s kExactBF16):
+    /// lin() widens BF16 exactly and sums as for F32, so the same scores from half the bytes.  false (the default):
+    /// as its file has it.
+    virtual bool router_bf16() const { return false; }
+    /// What is done to `rows` rows of logits on the card before they are copied out.
+    virtual void finish_logits(float* logits, int rows) { (void) logits, (void) rows; }
+    /// What a token's embedding is multiplied by on its way in.
+    virtual float embed_scale() const { return 1.f; }
+    /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
+    /// the state (save_state(), load_state()).  load_extra() gets the position the state is for.
+    virtual size_t extra_bytes() const { return 0; }
+    virtual void load_extra(const uint8_t* src, int64_t pos) { (void) src, (void) pos; }
+    /// Layer il's part of what save_state() writes, to its place in dst: the layer's recurrent state, and what
+    /// extra_bytes() counts for it, as they are once the layer has run every token before `pos`.  The card is
+    /// done with the layer when this is called.  save_state() is this for every layer; read() calls it for a
+    /// layer when the layer gets to a checkpoint, which is before the layers after it do.
+    virtual void save_layer(int il, int64_t pos, uint8_t* dst) = 0;
+    /// The draft block's attention for n tokens from position `pos`.  xn_ and xq_ hold its normed input; ao_ gets
+    /// its output, and the tokens leave their rows in its caches.  block_rows() only leaves the rows.
+    virtual void block_attend(int64_t pos, int n) { (void) pos, (void) n; }
+    virtual void block_rows(int64_t pos, int n) { (void) pos, (void) n; }
+    /// Which recording of a layer's head fits n tokens from pos().  Launches that are sized by the rows they read
+    /// are recorded once for each size (room()), and the architecture numbers the sizes from 0.
+    virtual int head_key(int il, int n) const { (void) il, (void) n; return 0; }
+    /// The same for a layer's tail, whose recording is one for every size unless the architecture has several (a
+    /// layer that runs more than once a token, each time with a state of its own).
+    virtual int tail_key(int il, int n) const { (void) il, (void) n; return 0; }
+    /// Above 0: a call's whole pass (run()) is recorded as two graphs, the first of this many layers' runs, so that
+    /// the card starts on it while the host launches the second.
+    virtual int whole_first_layers() const { return 0; }
+    /// True: a call's whole pass is recorded with programmatic dependent launches (pdl.hpp, pdl_scope()): a kernel
+    /// launched with launch_pdl() starts while the one before it ends, and waits for it in pdl_wait().
+    virtual bool whole_pdl() const { return false; }
+    /// False: a token's layers (run() of one token) are recorded and replayed only while its experts are routed on
+    /// the card (card_routes(): its whole pass can be one recording), and are otherwise launched one by one.  Windows
+    /// and step()'s rows keep their recordings.
+    virtual bool layer_records() const { return true; }
+    /// layer_head() takes step()'s rows in one call: the products for every row at once, and each row's recurrent
+    /// state and attention rows from its own sequence (rows_of_, seq_state(), seq_buf()), its position from at_.
+    /// Otherwise step() runs the head a row at a time, with the row's sequence bound.
+    virtual bool batch_heads() const { return false; }
+    /// With batch_heads(): layer_tail() takes step()'s rows too (rows_of_ set), for a recurrent state of each row's
+    /// own sequence after the experts (Inkling 2's convolution of the experts' sum).  step() then records a tail by
+    /// its rows' sequences, as a head, and does not split the rows into halves.
+    virtual bool tail_by_rows() const { return false; }
+    /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
+    virtual bool rows_snaps() const { return false; }
+    /// While step() runs a head in one call: each row's sequence and position, row after row; else null.  snap: for
+    /// the first of a sequence's two rows, where every recurrent layer leaves the state after it (at its place in
+    /// state_, as a window's snapshots), for keep_step() to go back to; else null.
+    struct Row {
+        int seq;
+        int64_t pos;
+        float* snap = nullptr;
+    };
+    const Row* rows_of_ = nullptr;
+    int n_rows_of_ = 0;
+    /// p, a place in the bound sequence's recurrent state, at the same place in sequence s's.
+    float* seq_state(int s, const float* p) const;
+    /// p, a place in one of the bound sequence's buffers (kv_alloc(), seq_alloc()), at the same place in s's.
+    void* seq_buf(int s, const void* p) const;
+    /// The rotary position of a row of text: its place in the sequence, unless pictures before it took fewer
+    /// positions than rows.
+    virtual int64_t turn(int64_t row) const { return row; }
+    /// The buffers that hold a row a token, and pos(), moved `by` rows on (back, when negative): a call for one
+    /// token then works in the place of another row of a window (run()).  An architecture adds its own buffers
+    /// that a layer's head leaves for the layer's tail.
+    virtual void shift_rows(ptrdiff_t by);
+    /// The tokens of a window of t that leave the recurrent state as it is after them, a bit a token.
+    unsigned snap_tokens(int t) const;
+    /// The other names of a tensor or a metadata key in the files of this architecture, or null.
+    virtual const Names* tensor_alias(const char* name) const { (void) name; return nullptr; }
+    virtual const Names* meta_alias(const char* key) const { (void) key; return nullptr; }
+
+    // ---- what it builds on ----
+    /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
+    bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
+    size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+    /// Every expert of this engine's layers is in its cache.
+    bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
+    void hand_on(int64_t pos, int n, float* h);
+    float* pass_rows(int n);
+    /// The carried rows (carry_rows()) of a call's n tokens to h, behind their rows of r_ there, for the next card;
+    /// and on that card, the ones of its call of n tokens from row `from` of what the card before handed on.
+    void carry_out(float* h, int n);
+    void carry_in(int64_t from, int n);
+    /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0 or IQ4_NL), for a matrix only guesses are made with: a
+    /// guess is checked, so a less exact one costs a wrong guess now and then and no token.  (Inkling 2 reads its
+    /// attention's matrices so with --attn-requant: inkling2.cpp.)
+    /// kExactBF16: an F32 tensor all of whose values are BF16 ones (exact_bf16()) goes to VRAM as BF16, the same
+    /// values in half the bytes; any other as kAnyMat.
+    enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16 };
+    /// The tensor is F32 and every value of it is a BF16 one (its low 16 bits are zero).
+    bool exact_bf16(const TensorInfo* t) const;
+    uint32_t guess_type_ = 2;   ///< kTypeQ4_0
+    Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
+               float (*fix)(float) = nullptr);
+    Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
+                  float (*fix)(float));
+    float global_scale(const TensorInfo& t) const;
+    const TensorInfo* tensor(int il, const char* name) const;
+    const Shards& home(const TensorInfo& t) const;
+    const MetaValue* meta_in(const Shards& g, const char* key) const;
+    /// A number of the model's shape, which its file must have.
+    int shape_i(const char* key) const;
+    float shape_f(const char* key) const;
+    void load_shape();
+    void load_moe(int il, bool shared = true);
+    void alloc();
+    void shared_scratch();
+    float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
+    virtual void draft_rows(const int32_t* tokens, int first, int n);
+    /// A window's guesses after `token` into h_block_ (block_n_ of them): the model's own layers over a block of
+    /// block_mask() rows, or the family's drafter (own_blocks()).
+    virtual void guess_block(int32_t token);
+    /// True: the family guesses blocks itself (guess_block()), with --window above 1.
+    virtual bool own_blocks() const { return false; }
+    /// Single-sync verify+draft hook invoked inside greedy window() after likeliest_rows and before sync.
+    virtual bool fuse_draft_after_window(const int32_t* w, int t) {
+        (void) w;
+        (void) t;
+        return false;
+    }
+    const Image* image_at(int64_t row) const;
+    bool input(int32_t token, int64_t row, float* dst) const;
+    void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
+    void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
+    /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
+    void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
+    void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
+    /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
+    ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
+    void fill_expert_cache();
+    /// --expert-gpu: the second card takes the experts fill_expert_cache() left out (expert_card.cpp).
+    void fill_expert_card();
+    void ensure_stage();
+    void stage_pins();   ///< h_stage_, once an expert is staged
+    void start_swaps();
+    void plan_ahead(Layer& L, int il);
+    void run(const int32_t* tokens, int n);
+    bool pick_way(int t);
+    void took_way(int t, double ms);
+    void layer(int il, int n);
+    void save_last(uint8_t* dst);
+    void moe_router(const Layer& L, int n);
+    bool moe(Layer& L, int il, int n, const std::function<void()>* first = nullptr);
+    struct DeferState {
+        bool active = false;
+        int prev_il = -1;
+        int prev_pass = 0;
+        int rows = 0;
+        int slot = 0;
+        int gu_type = 0, u_type = 0, d_type = 0;
+        float limit = 0.f;
+        std::vector<CpuExpert> jobs;
+        std::vector<float> x_copy;
+        std::vector<uint8_t> late;
+        std::vector<size_t> pinned_slots;
+        std::function<void(int)> wait;
+        std::function<void()> task;   ///< kept alive until defer_aside_->finish() (Aside::start stores &fn)
+        double cpu_ms = 0.0;
+    };
+    bool moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState& pending,
+                   const std::function<void()>* apply_prev = nullptr);
+    void defer_finish(DeferState& pending);
+    bool card_moe(int n);
+    bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
+                  bool defer_cur = false);
+    /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
+    /// a time (moe()).
+    bool batched(const Layer& L, int n) const;
+    /// The routed experts' rows a call routed on the card has room for (d_): a window of a model that guesses its
+    /// own block, or kSumRows.  The others keep kSumRows, whose windows past it are routed on the host as before.
+    int card_rows() const;
+    void moe_add(int n);
+    // record(): null when the card has no VRAM for the recording even after drop_recordings(); `work` has then run
+    // unrecorded (run_direct()), unless `run_if_not` is false, when the caller runs it with run_direct() itself.
+    template <class F>
+    void* record(F&& work, bool run_if_not = true);
+    template <class F>
+    void run_direct(F&& work);
+    /// cudaGraphInstantiate, with VRAM given back first when the card has none for it (the step recordings, then
+    /// drop_recordings()); null when it still has none.  Its graph stays the caller's to destroy.
+    void* instantiate(void* graph);
+    /// record()'s recordings made before this call are destroyed, and made again where they are next needed.
+    size_t drop_recordings();
+    /// At a call's start, after a recording the card had no VRAM for: the expert cache gives up a piece for them.
+    void graph_room();
+    // step()'s recordings where the tails take the rows (tail_by_rows(): Inkling 2).  They are keyed by the rows'
+    // sequences and rooms, so slots that come and go make more of them for as long as the engine runs: at most
+    // step_cap_ are held, the least recently launched dropped first (trim_step_graphs()), and a recording the card has
+    // no memory for runs unrecorded (record_step()).  The other families' step() records as before.
+    bool step_replay(std::map<std::vector<int>, void*>& in, const std::vector<int>& key, const std::function<void()>& work);
+    void* record_step(const std::function<void()>& work);
+    void trim_step_graphs(size_t keep, bool all);
+    void moe_rows(Layer& L, int il, int n);
+    void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
+    void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
+                    bool alone, size_t at = 0);
+    bool ring_plan(int* half);
+    void drop_ring_next();
+    // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
+    // card slot's layout.
+    void build_mirror();
+    const uint8_t* mirror(int il, int e) const {
+        return mirror_of_.empty() ? nullptr : mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+    }
+    uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, or null
+    void lock_queue(int il, int e);           ///< Options::lock_experts: for lock_loop() to copy into the mirror
+    void lock_loop();
+    void lock_settle();                       ///< the copies lock_loop() has made, the mirror's now
+    /// Options::lock_experts: an expert grow_cache() brings back keeps its copy in the mirror.  Those are mostly the
+    /// experts the next long read takes from the cache again (widen_stage(), take_prompt()), which then go with no copy
+    /// back from the card: given back, the copies held every 4,833-token read of Qwen3.6 UD-Q3_K_M on a 4090 2-3%
+    /// under the default's.
+    bool refills_mirror() const { return opt_.lock_experts; }
+    void mirror_give(int il, int e);          ///< the expert is on the card: its slot is a spare again
+    void mirror_keep(int il, int e, const uint8_t* vram);   ///< the expert leaves the card: its slot copied back
+    GatherPiece* gather_slot();
+    void vram_ahead(int j, int n, size_t part);
+    const uint8_t* ahead_of(int il, int e, unsigned& read);
+    bool up_busy() const;   ///< up_ has uploads ahead still to copy (up_last_)
+    void mind_memory();
+    void follow(int written);
+    void follow_loop();
+    void embed(int32_t token, float* dst) const;
+    void dbg(const char* name, int il, const float* dev, int n);
+    float* fbuf(size_t n);
+    int room(int n) const;
+    int room_key(int n) const;
+    void* dmalloc(size_t bytes, const char* what);
+    /// `live`: memory that the card and the host read and write while a kernel runs (the doorbell): on HIP
+    /// coherent (hipHostMallocCoherent), so the card never reads it from a cache; on CUDA all pinned memory is.
+    void* hmalloc(size_t bytes, const char* what, bool live = false);
+    void hfree(void* p);
+    void alloc_h_res(int need_rows, size_t r_bytes);
+    void free_h_res() noexcept;
+    std::vector<uint8_t> ram_keep(const std::vector<float>* lately = nullptr) const;
+    bool read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy = false) const;
+    /// A write into VRAM, on st_.  Every one of them goes through these two or is an async call on a stream of
+    /// its own: see the note on h2d() in engine.cpp.
+    void h2d(void* dst, const void* src, size_t bytes);
+    void zero_vram(void* dst, size_t bytes);
+    /// An attention cache for alloc_caches(): `bytes` for every `per` rows, with addresses for the whole context
+    /// and VRAM for the rows the sequence has reached (cover()).
+    void* kv_alloc(size_t bytes, int per);
+    /// A buffer of the sequence's own that does not grow with it, such as a window layer's ring of rows.
+    void* seq_alloc(size_t bytes, const char* what);
+    /// VRAM in every attention cache for the rows below `end`, before a call writes them.
+    void cover(int64_t end);
+
+    // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
+    // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
+    struct Mapped {
+        unsigned long long base = 0;   ///< a CUdeviceptr
+        size_t reserved = 0, mapped = 0;
+        size_t piece0 = 0;    ///< the piece size an equal-piece cache kept when it was cut to nothing
+        bool equal = false;   ///< its pieces are all of one size even where the other reservations' are not (the expert cache)
+        std::vector<std::pair<unsigned long long, size_t>> pieces;   ///< allocation handles and their bytes, in order
+    };
+    struct Kv : Mapped {
+        size_t bytes = 0;   ///< for every `per` rows
+        int per = 1;
+    };
+    void vmm_reserve(Mapped& m, size_t bytes);
+    void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
+    void vmm_unmap(Mapped& m, size_t bytes);
+    void vmm_settle();
+    void vmm_free(Mapped& m);
+    /// The pool (Options::vram_pool): handles of pg_ bytes, claimed once, that the maps take from and the unmaps give to.
+    void vpool_claim(size_t bytes);
+    bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed);
+    bool vpool_release(size_t target_bytes, size_t* released_out = nullptr);
+    size_t vpool_bytes() const { return vpool_.size() * pg_; }
+    size_t kv_step_bytes() const;
+    size_t total_kv_mapped_bytes() const;
+    size_t pool_bytes_total() const;
+    size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const;
+    VramBudgetConfig vram_budget_config() const;
+    VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
+    bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
+    void shrink_cache(size_t bytes);
+    int grow_cache(size_t bytes, bool later = false);
+    /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
+    Mapped prompt_map_;
+    size_t prompt_bytes_ = 0;
+    bool prompt_lends_ = false, prompt_lent_ = false;
+    /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
+    /// from the start (alloc()).
+    Mapped work_map_;
+    size_t work_bytes_ = 0;
+    /// What take_prompt()'s cut of the expert cache gave up beyond the work memory's share (whole pieces).
+    size_t work_over_ = 0;
+    bool work_lent_ = false;
+    void take_prompt();
+    void lend_prompt();
+    /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
+    /// and one for a prompt's batch, which is part of prompt_map_ and lent with it.  use_scratch(true) gives the
+    /// buffers their places in the prompt's, use_scratch(false) in the other.  Recordings are made and replayed
+    /// with the few tokens' layout only.
+    bool two_scratch_ = false, prompt_scratch_ = false;
+    float* scratch_few_ = nullptr;
+    float* scratch_batch_ = nullptr;
+    void use_scratch(bool batch);
+    void fill_now();
+    void widen_stage(bool two_layers = false);
+    void narrow_stage();
+    void trim_stage();
+    void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
+    bool mind_card_vram(bool allow_grow = true);
+    size_t trim_card_kv(int64_t end);
+    int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
+    int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
+    int64_t kv_ahead() const;   ///< and the rows it maps past the call's
+    void held_is_budget();
+    void settle_swaps();
+    virtual void clear_arch_graphs() {}
+#if defined(STRATA_GPU_METAL)
+    virtual std::optional<uint64_t> metal_host_available() const;
+    size_t metal_host_headroom();
+    void metal_invalidate_graphs();
+    void metal_sync_memory();
+    void metal_cover(int64_t end);
+    virtual void metal_resize_cache(size_t limit);
+    bool metal_mind_memory();
+    size_t metal_cache_limit_ = SIZE_MAX;
+    size_t metal_cache_bytes_ = 0;
+    size_t metal_warm_bytes_ = 0;
+    unsigned metal_growth_samples_ = 0;
+    bool metal_host_warning_ = false;
+#endif
+
+    Options opt_;
+    std::unique_ptr<Shards> gg_;
+    std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
+    const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
+    std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
+    std::unique_ptr<Aside> aside_;       ///< hands the card a call's cached experts while the workers do the CPU's
+    std::unique_ptr<Aside> defer_aside_; ///< runs deferred CPU experts asynchronously while the card advances to next layer
+#if !defined(STRATA_GPU_METAL)
+    std::unique_ptr<ExpertCard> ecard_;  ///< --expert-gpu's card, or null
+#endif
+    int node_ = -1;
+    // A layer split (open()).  The layers of the model are [lo_, hi_) here, and the engine of the next card has
+    // the ones after.  A later card's engine reads its first layer's input from pass_, which the one before wrote:
+    // a row of the residual a position, from pass_at_.
+    int lo_ = 0, hi_ = 0;
+    int end_ = -1;                        ///< what open() asked for hi_; -1: the model's end
+    bool split_ = false;                  ///< one of several engines: a call sets its card first
+    std::unique_ptr<Engine> next_;
+    int64_t read_draft_calls_ = 0;               ///< read_draft_calls_for_test()
+    const float* pass_ = nullptr;
+    int64_t pass_at_ = 0;
+    int pass_n_ = 0;                      ///< the rows the card before handed on at pass_ (carry_in())
+    float* h_pass_ = nullptr;             ///< pinned; h_pass_rows_ tokens' rows
+    int h_pass_rows_ = 0;
+    mutable Stats all_stats_;             ///< stats() of every card's engine together
+    double node_share_ = 0;
+    std::thread mapper_;                  ///< reads the experts' pages once after load, so they are mapped
+    std::vector<MirrorPiece> mirror_blocks_;        ///< the mirror's pinned memory
+    std::vector<uint8_t*> mirror_of_;               ///< per (layer, expert): its slot in the mirror, or null
+    std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
+    std::vector<size_t> mirror_stride_;             ///< per trade class: a slot's bytes
+    bool mirror_registered_ = false;                ///< the pieces are cudaHostRegister()'s, not cudaMallocHost()'s
+    // Options::lock_experts: lock_loop()'s thread, the experts asked of it (layer * n_expert + expert) and the copies
+    // it has made, with their slots, under lock_m_; lock_done_n_ is lock_done_'s size, for lock_settle() to look at
+    // without the lock.  lock_blocks_ are the thread's pinned pieces, freed once it is joined.  lock_idle_: no request
+    // under way (trim() to the next read() or run()), when the thread copies.  lock_asked_, the main thread's: per
+    // (layer, expert), asked of the thread and not settled yet.
+    std::vector<uint8_t> lock_asked_;
+    std::thread lock_thread_;
+    std::mutex lock_m_;
+    std::condition_variable lock_cv_;
+    bool lock_quit_ = false;
+    std::atomic<bool> lock_idle_{false};
+    std::vector<int64_t> lock_want_;
+    std::vector<std::pair<int64_t, uint8_t*>> lock_done_;
+    std::atomic<int> lock_done_n_{0};
+    std::vector<MirrorPiece> lock_blocks_;
+    GatherPiece* gather_ring_ = nullptr;            ///< pinned piece lists of the gathers, taking turns
+    void* gather_ev_[8] = {};                       ///< per list: marks the card's read of it
+    int gather_at_ = 0;
+    std::vector<int> stage_rest_;                   ///< stage()'s experts the mirror lacks: their places
+    // While an answer is written the staging buffer is idle.  vram_ahead() uploads the next MoE layer's guessed
+    // experts that the card lacks into it from the mirror, a group of slots a call, while the CPU computes this
+    // layer's; that layer's call runs on the card the ones that have arrived (ahead_of()).
+    struct Ahead {
+        static constexpr int kSlots = 16;
+        int il = -1;           ///< the layer the group's experts are of; -1: none
+        int n = 0;
+        uint32_t here = 0;     ///< the uploads known to have arrived, a bit each
+        int32_t e[kSlots];
+        void* up = nullptr;    ///< marks their uploads, on up_
+        void* arrived[kSlots] = {};   ///< marks each one's upload, on up_
+        void* read = nullptr;  ///< marks the launches of the last call that read them, on st_
+    };
+    static constexpr int kAheadGroups = 6, kAheadGuesses = 4;
+    Ahead ahead_[kAheadGroups + 1];   ///< and last, the misses a call uploads for itself (moe())
+    int ahead_turn_ = 0, ahead_slots_ = 0;
+    void* up_last_ = nullptr;   ///< the `up` of the last uploads ahead put on up_
+    size_t ahead_stride_ = 0;
+    std::atomic<bool> map_quit_{false};
+    /// Options::lock_experts without the mirror: the experts whose pages are locked (layer * n_expert + expert), first
+    /// by mapper_, then by relock() between requests once mapper_ is done (locks_ready_)
+    std::vector<uint8_t> locked_;
+    std::atomic<bool> locks_ready_{false};
+    void lock_outside(const std::vector<std::pair<int, int>>& outside);
+    void relock();
+    void* st_ = nullptr;   ///< the stream everything but the staging ahead runs on
+    bool freeze_experts_ = false;            ///< STRATA_FREEZE_EXPERTS: the experts' split is frozen
+                                             ///< for the engine's whole run (see Engine::load())
+    bool freeze_experts_asked_ = false;      ///< the env was set: refreeze_experts() puts it back after the
+                                             ///< serve VRAM resize lifted it (unfreeze_experts())
+    int expert_cap_ = -1;                    ///< STRATA_GPU_EXPERTS: the expert cache holds this many, for the run
+    void* blas_ = nullptr; ///< cuBLAS on st_
+    void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
+    void* ev_row_[8] = {}; ///< one for each token a window can have
+    std::vector<void*> dev_allocs_, host_allocs_;
+    std::vector<void*> graphs_;   ///< every recorded graph, to destroy
+    std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
+                                                 ///< every layer's head_key()
+    /// step()'s layers and logits recorded as one: by its rows, each row's sequence, guess and head_key()s
+    std::map<std::vector<int>, void*> step_passes_;
+    /// step_replay()'s recordings: the step that last launched each one (step_no_)
+    std::map<void*, uint64_t> step_used_;
+    uint64_t step_no_ = 0;          ///< step()s so far
+    uint64_t step_rec_retry_ = 0;   ///< after a recording the card had no memory for: none before this step
+    uint64_t step_tries_ = 0;       ///< record_step()'s instantiations (STRATA_POLY_STEP_RECORD_FAIL)
+    size_t step_cap_ = 0;           ///< the most step_used_ holds (STRATA_POLY_STEP_GRAPHS; 0 until the first)
+    size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
+    size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
+    bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
+    /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
+    std::map<void*, uint64_t> rec_made_;
+    uint64_t rec_call_ = 0;         ///< run()s and step()s so far
+    uint64_t rec_tries_ = 0;        ///< record()'s instantiations (STRATA_POLY_RECORD_FAIL, STRATA_POLY_RECORD_DROP)
+    int rec_off_ = 0;               ///< calls left that record nothing: the card had no VRAM, and graph_room() none
+    int rec_room_mib_ = 0;          ///< what graph_room() took from the expert cache; mind_card_vram() keeps it free
+    bool rec_short_ = false;        ///< a recording found no VRAM in this call: graph_room() at the next one
+    bool direct_ = false;           ///< run_direct() is running a recording's launches unrecorded
+    size_t rec_dropped_ = 0, rec_unrecorded_ = 0;
+    void* tail_ = nullptr;        ///< one token's launches from the last layer to the logits, recorded
+    void* tail_picks_ = nullptr;  ///< the same, the most likely token in place of the logits (eval_picks())
+    // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
+    // the token's place in the sequence and its rotary position before it replays the layers.
+    long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
+    long long* h_at_ = nullptr;   ///< pinned
+    bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
+    bool recorded_ = false;       ///< took_record()
+
+    // geometry
+    int n_embd_ = 0, n_layer_ = 0, n_vocab_ = 0;
+    int n_ff_ = 0;            ///< a dense FFN's width, in the architectures that have one
+    int n_expert_ = 0, n_used_ = 0, n_ff_exp_ = 0, n_ff_shexp_ = 0, n_moe_ = 0;
+    int rows_ = 1;            ///< tokens the scratch is sized for
+    int read_rows_ = 1;       ///< the most tokens read() takes
+    // read()'s calls between two layers: r_ holds two calls' rows, and with more calls than that the others'
+    // wait in host memory, copied out and in beside the card's work on the call between
+    struct Call {
+        int at, m, mark;      ///< its first row among the read's (co-reads' after its own), how many, the mark it ends at
+        int seq;              ///< its sequence (bound_ for the read's own)
+        int64_t pos;          ///< its first token's place in that sequence
+        const int32_t* tok;   ///< and its tokens
+    };
+    std::vector<Call> calls_;
+    // With co-reads, calls go through a layer's routed experts together while their rows fit the scratch
+    // (layer_pack()), and the calls are between two layers as a pack: calls first..first+n-1, its rows at..at+m-1
+    struct Pack {
+        int first, n, at, m;
+    };
+    std::vector<Pack> packs_;
+    std::vector<int32_t> pack_tok_;   ///< the read's tokens, co-reads' after its own: a pack's for the routing
+    void layer_pack(int il, const Pack& p, float* rows);
+    bool read_groups(const Mark* marks, int n_marks, const std::function<bool(int, int)>* turn, int n);
+    Mapped carry_map_;           ///< read_groups()'s calls' rows: VRAM the expert cache lends a read (carry_take())
+    size_t carry_cut_ = 0;       ///< what the cache gave up for it, which it takes back (carry_give())
+    bool carry_lent_ = false;
+    float* carry_take(size_t bytes, size_t most);
+    void carry_give();
+    HostResBuffer h_res_buf_; ///< read()'s host residual rows: pinned first, pageable fallback when pinning fails
+    void* rs_ = nullptr;      ///< the stream of those copies
+    void* ev_in_[2] = {};     ///< marks a call's rows in each half of r_
+    void* ev_out_[2] = {};    ///< marks the card done with a call in each half
+    float rms_eps_ = 0;
+    bool gelu_ = false;       ///< the routed experts' activation: GELU of the gate, else SiLU within the layer's limits
+    /// above 0: the routed experts' activation is SiTU, beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)
+    float situ_beta_ = 0, situ_lb_ = 0;
+    /// the file's ffn_gate_up_exps.scale is each expert's scale of its joined gate and up product, whatever the
+    /// experts' type, and ffn_down_exps.scale of its down product (load_moe())
+    bool joined_scales_ = false;
+    /// the cached experts' slots launches may take the kernels that keep more lanes busy (kernels::MmvqSlots::lanes):
+    /// the same bits.  Inkling 2 and Qwen4, where they were measured.
+    bool lane_slots_ = false;
+    /// moe_card() fuses swiglu_clamp_rows with Q8_1 quantization directly into q8_ (bitwise native_quantize_q8_1).
+    bool swiglu_q8_ = false;
+    std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
+    /// a prompt batch's products go through guard_half_sums(): the model's activations can sum past a half's range
+    /// in a block.  Off for the models whose sums stay in range: it cost LFM2.5 4% of a 30K prompt's read on a 5090.
+    bool half_sum_guard_ = false;
+    /// In a read of several calls, moe_rows() hands the card a call's row tables by a kernel that reads them from
+    /// pinned memory (copy2()), not by a copy: the copies to the card go one after the other, and a call's tables
+    /// (about 100 KB) waited behind the layer's experts on their way to the staging buffer.  Inkling 2's on CUDA
+    /// unless STRATA_INK_KERNEL_TABLES=0, else off.
+    bool kernel_tables_ = false;
+
+    std::vector<Layer> layers_;   ///< the model's, and after them the draft block
+    Dev out_norm_, output_;
+    bool draft_ = false;
+    bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
+    bool block_guess_ = false;    ///< the model guesses a window's tokens itself, in a block (block_mask())
+    bool block_pass_ = false;     ///< the call under way is that block: its tokens see each other, no state changes
+    Likeliest* h_block_ = nullptr;   ///< the block's guesses and their probabilities, pinned
+    int block_n_ = 0;                ///< how many it holds
+    bool fuse_draft_ = false;        ///< fuse GPU accept + draft block inside the next greedy window()
+    bool fused_draft_ready_ = false; ///< true when the last window() fused a draft block into h_block_
+    Dev d_proj_, d_enorm_, d_hnorm_, d_head_;   ///< the draft block's input projection and norms, and its output norm
+    const uint8_t* tok_embd_ = nullptr;   ///< the token table in the mapped file, tok_row_ bytes a token
+    size_t tok_row_ = 0;
+    uint32_t tok_type_ = 0;
+
+    uint8_t* dense_ = nullptr;   ///< the dense weights' arena
+    size_t dense_bytes_ = 0, dense_at_ = 0;
+    uint8_t* exp_ = nullptr;     ///< the routed experts' arena
+    size_t exp_at_ = 0;
+    Mapped arena_;               ///< its VRAM, when the card maps VRAM a piece at a time
+    bool vmm_ = false;           ///< it does; without that every cache is as large as it can get from the start
+    bool pool_on_ = false;       ///< Options::vram_pool, with VMM
+    bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
+    size_t pg_ = 0;              ///< the pool's handle size
+    size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
+    std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped
+    int device_ = 0;
+    bool luid_valid_ = false;
+    uint8_t luid_[8] = {};
+    VramBudgetRateLimiter vram_limiter_;
+    int64_t vram_last_mid_poll_ms_ = -1;
+    size_t grain_ = 0;           ///< what the card maps VRAM in
+    std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
+    int64_t kv_rows_ = 0;        ///< the rows they have VRAM for
+    int64_t kv_reach_ = 0;       ///< the furthest row cover() was asked for since the last trim_kv()
+    // The sequences (bind()).  The bound one's are the members above and below (pos_, kv_, state_ ...); the
+    // others wait in seqs_, with what alloc_caches() gave them and the launches recorded with their buffers.
+    struct Buf {
+        void* p = nullptr;
+        size_t bytes = 0;   ///< a kv_alloc() buffer's for every `per` rows; a seq_alloc() one's, all of it
+        int per = 0;        ///< 0: seq_alloc()'s
+#if defined(STRATA_GPU_METAL)
+        size_t capacity = 0; ///< allocated bytes, distinct from the logical context's address range
+#endif
+    };
+    struct Seq {
+        int64_t pos = 0, kv_rows = 0, kv_reach = 0, ahead_pos = -1;
+        int32_t ahead_tok = 0;
+        float* state = nullptr;
+        std::vector<Kv> kv;
+        std::vector<Buf> bufs;
+        std::vector<Image> images;
+        std::vector<std::vector<void*>> heads;   ///< Layer::heads, by layer
+        std::map<std::vector<int>, void*> passes;
+        void* tail = nullptr;
+        void* tail_picks = nullptr;
+        // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
+        // VRAM behind them.  The twin is a sequence's: a batch gives every row its own sequence, and the twin is
+        // where that sequence's prompt batch reads, so the twin belongs with the sequence's other members.
+        Mapped twin_k, twin_v;
+        size_t twin_mapped = 0;
+    };
+    std::vector<Seq> seqs_;      ///< the bound one's place holds nothing while it is bound
+    int bound_ = 0;
+    std::vector<Buf> bufs_;      ///< the bound sequence's: what kv_alloc() and seq_alloc() gave it, in that order
+    size_t again_ = SIZE_MAX;    ///< while alloc_caches() points at the bound sequence's buffers again: the next one
+    // The bound sequence's fp16 twin of its int8 caches (Gemma 4's --kv int8): the addresses for the whole and
+    // the VRAM behind them.  A sequence's own, since a batch gives every row its own sequence.
+    Mapped twin_k_, twin_v_;
+    size_t twin_mapped_ = 0;
+    void park_bound();
+    void take_bound(int s);
+    void hold(int s);   ///< bind() on this card alone
+    size_t other_rows() const;
+    size_t budget_ = 0;          ///< their VRAM and the expert cache's together, as the cache was filled
+    int asked_reserve_mib_ = -1; ///< Options::vram_reserve_mib as load() got it
+    int reserve_mib_ = 0;        ///< what the cache was sized to leave free
+    bool ram_tight_ = false;     ///< the machine's RAM is within 5 GiB of the model's files (fill_expert_cache())
+    int minds_ = 0;              ///< mind_vram()'s calls
+    int full_cached_ = 0;        ///< the cache as load() filled it: its experts and their bytes
+    size_t full_bytes_ = 0;
+    float* scratch_ = nullptr;
+    size_t scratch_at_ = 0;
+    int buf_rows_ = 1;           ///< the tokens the scratch's layout is for: rows_, or fewer (use_scratch())
+    float* state_ = nullptr;     ///< every recurrent layer's state; with a draft block, hn_'s first row
+    size_t state_n_ = 0, rec_n_ = 0;   ///< all of it, and the recurrent layers' part
+    // The draft block reads the model's output for the token before each of its tokens.  Row 0 is the output of
+    // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
+    float* hn_ = nullptr;
+    Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
+    int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
+    int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
+    int32_t ahead_tok_ = 0;             ///< which is this one
+    float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), rec_n_ apart
+    int snap_places_ = 0;        ///< how many states it holds
+    float* snap_at_ = nullptr;   ///< where the call under way leaves the first of its states
+    unsigned snap_bits_ = 0;     ///< the tokens of the call under way that leave their state, a bit a token
+    bool windowed_ = false;      ///< the call under way is a window's
+    // step() with guesses: a place for every sequence's state after its first row, and what keep_step() settles
+    float* step_snap_ = nullptr;
+    float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
+    Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
+    Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
+    bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
+    bool eval_picks_ = false;                            ///< asked for the next eval()
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
+    std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
+    std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
+    int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
+    // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
+    // (run()).  Which takes less time depends on the card, on the CPU and on how many of the experts the cache
+    // has, so each way's time is kept for each window size (pick_way(), took_way()).
+    struct Way {
+        double ms = 0;           ///< what a window took this way, the later ones counting for more
+        int n = 0;               ///< how many were timed
+    };
+    Way way_[2][9];              ///< [in halves][the window's tokens]
+    int way_calls_[9] = {};      ///< windows of each size since the way behind had one
+    int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
+    bool halves_ = false;        ///< the way of the window under way
+    float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
+    int wlogits_rows_ = 0;
+    uint8_t* h_state_ = nullptr;   ///< pinned: save_state()'s way to its caller's memory, and read()'s checkpoints'
+    void* ev_saved_ = nullptr;     ///< marks read()'s copy of a checkpoint's state into one of them
+    size_t h_state_bytes_ = 0;
+    std::vector<uint8_t*> h_marks_;   ///< pinned: read()'s checkpoints' states after the first (mark_buffers())
+    size_t h_mark_bytes_ = 0;         ///< the size of each of them
+    size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
+    bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
+    bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
+    uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
+    void state_out(const uint8_t* from, uint8_t* to);
+    std::vector<uint8_t*> stage_marks(const Mark* marks, int n_marks);
+    void mark_buffers();
+    int cached_ = 0;
+
+    // device scratch: a layer's input streams, one stream, the normed input, the attention's and the FFN's output
+    float *r_ = nullptr, *cur_ = nullptr, *xn_ = nullptr, *ao_ = nullptr, *fo_ = nullptr;
+    float* wf_ = nullptr;      ///< the largest BF16 matrix as floats: lin() multiplies a prompt batch by cuBLAS
+    size_t bf16_max_ = 0;      ///< that matrix's values
+    std::vector<Dev> mats_;    ///< the quantized matrices upload() put in VRAM, lin()'s (alloc() makes room for them)
+    float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *d_ = nullptr, *rl_ = nullptr,
+          *logits_ = nullptr;
+    void *xq_ = nullptr, *q8_ = nullptr;
+
+    // pinned host buffers
+    float *h_r_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;
+    // Expert Deferral (--defer-rank >= 0): ping-pong host buffers for deferred inputs (doorbell) and outputs (both paths)
+    float *h_x_def_[2] = {}, *h_cpu_def_[2] = {};
+    int defer_slot_ = 0;
+    bool eval_wants_logits_ = false;   ///< eval(want_logits) context for gating decode-only deferral on n == 1
+
+    // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
+    std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
+    float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
+    float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())
+    void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
+    void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
+    void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
+    size_t mqx_bytes_ = 0;
+    int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
+    int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
+    int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned
+    int32_t* d_ids_ = nullptr;                    ///< a batch's experts and weights when it routes on the card
+    float* d_wts_ = nullptr;
+    void* d_grp_ = nullptr;                       ///< GPU expert dedup table for multi-token moe_card()
+    int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
+    float* h_wts_ = nullptr;                      ///< pinned: their weights, for step()'s and window()'s rows (bells())
+    /// While moe() takes several rows: their picks from the card (h_ids_, h_wts_), as a token alone routes there
+    const int32_t* step_ids_ = nullptr;
+    void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
+    std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    // card_far_: with most experts cached, a few tokens route on the card even so (card_moe()), and a call's experts
+    // the card lacks are copied from their mirror slots into the staging buffer by the card first (moe_card())
+    bool card_far_ = false;
+    void** d_far_ = nullptr;                      ///< per (layer, expert): its mirror slot where L.slot is null
+    std::vector<void*> h_far_;                    ///< what d_far_ holds
+    void** d_tab_ = nullptr;                      ///< a call's table: the layer's slots and its staged experts
+    FarFetch* d_fetch_ = nullptr;
+    int* d_nfetch_ = nullptr;
+    int32_t* d_use_ = nullptr;                    ///< per (layer, expert): picks of calls routed on the card
+    std::vector<int32_t> h_use_;
+    bool card_routes() const { return all_cached() || card_far_; }
+    // The doorbell (bells()): a token routed on the card with experts outside VRAM.  moe_card() rings h_bell_ with the
+    // ones the card lacks and multiplies the others, their misses reading zero_slot_ (d_zslots_); the host's threads
+    // compute the misses (bell_serve()) while the card goes on, and the card adds their sum (bell_add()) before the
+    // layer's tail.  No host wait inside the token, so its layers are one recording.
+    ExpertBell* h_bell_ = nullptr;                ///< pinned, the card's and the host's
+    uint32_t* d_bell_seq_ = nullptr;              ///< the card's rings so far, and the ring of the layer under way
+    uint32_t bell_seen_ = 0;                      ///< the last ring the host answered
+    void** d_zslots_ = nullptr;                   ///< d_slots_ with zero_slot_ for every expert outside VRAM
+    uint8_t* zero_slot_ = nullptr;                ///< an expert of zeros: a miss's products are 0 on the card
+    void* ev_bell_ = nullptr;
+    bool bell_ = false;                           ///< this call rings (run())
+    bool bell_defer_ = false;                     ///< this call uses deferred doorbell slots (dslot[0..1], ack_def)
+    bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
+    bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
+    bool bell_on(int n) const;
+    bool bell_pending() const noexcept { return bell_pending_; }
+    /// Drain any pending doorbell rings on st_ before synchronizing the compute stream (#419).
+    void sync_st(const char* what);
+    // Where a token alone routes on the card (the doorbell), rows the host takes are routed there too (route_card(),
+    // step_ids_): the host's route() need not round the gates like the card's.  The first: whether a token alone is
+    // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).
+    bool picks_like_alone() const;
+    bool picks_like_alone(const Layer& L) const;
+    void bell_serve();
+    bool bell_job(uint32_t seq);
+    void bell_job_defer(uint32_t seq);
+    void bell_unwind();
+    uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
+    uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
+    void* ev_stage_[2] = {};                      ///< marks the upload out of each
+    void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
+    void* ev_ahead_ = nullptr;                    ///< marks the last of them
+    void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
+    void* ev_slot_free_[2] = {};                  ///< stage_ring: marks the last read of each half of the buffer
+    void* ev_slot_ready_[2] = {};                 ///< stage_ring: marks the copy that filled each half
+    size_t ring_stride_ = 0, ring_for_ = 0;       ///< stage_ring: a half's bytes, for the stage_bytes_ they were made for
+    int ring_half_ = 0;                           ///< stage_ring: the experts a half holds (0: too few for it)
+    unsigned ring_seq_ = 0;                       ///< stage_ring: the rounds so far, the half of the next is its parity
+    bool ring_staging_ = false;                   ///< stage_ring: stage() is filling a half for the ring
+    int ring_il_ = -1;                            ///< stage_ring: the layer whose experts the two halves hold, or -1: the last call
+                                                  ///< copied them all ahead and nothing else, so the next call of it finds them
+    std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
+    unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
+    int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
+                                                  ///< half (Options::stage_next), or -1
+    std::vector<int32_t> ring_next_ahead_;        ///< stage_ring: those experts, in their order
+    unsigned ring_next_base_ = 0;                 ///< stage_ring: the half their first round goes to, by parity
+    int ring_next_rounds_ = 0;                    ///< stage_ring: their rounds (1 or 2)
+    bool ring_last_call_ = false;                 ///< stage_ring: this call is the layer's last in the read
+    size_t stage_wide1_ = 0;                      ///< stage_ring: a read's width for one layer (STRATA_POLY_STAGE_NEXT's fallback)
+    bool stage_two_ = false;                      ///< stage_ring: the read widened the buffer to two layers (widen_stage())
+    bool ring_next_read_ = false;                 ///< stage_ring: a read whose layers may copy the next one's experts
+    void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
+    int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
+    std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
+    double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing
+    bool shared_ahead_ = false;                   ///< read() runs several calls: each copies ahead, whatever its size
+    size_t stage_bytes_ = 0, chunk_bytes_ = 0;
+    Mapped stage_map_;                            ///< stage_'s VRAM when it can grow for a read (stage_read_mib)
+    size_t stage_narrow_ = 0, stage_wide_ = 0;    ///< stage_bytes_ outside a read and inside one
+    bool stage_lent_ = false;                     ///< the expert cache has lent the buffer VRAM (widen_stage())
+    bool stage_trims_ = false;                    ///< stage_map_ in pieces that trim_stage() cuts after the fill
+    size_t stage_full_ = 0;                       ///< its size before the cut, mapped again for resize_cache()
+    size_t stage_cut_ = 0;                        ///< what the cache gave up for it, which it takes back
+    int stage_turn_ = 0;
+    std::vector<int32_t> ids_, count_, first_, group_, round_, round_row_;
+    std::vector<int> staged_tiles_;   ///< STRATA_POLY_STAGED_TILES: the rows that end a size class of staged experts
+    std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
+    std::vector<float> bias_rl_;     ///< one token's scores or pick bias with Options::cache_bias (route_cached())
+    struct Run {
+        int c, j, m, most;   ///< the rows' class, its first cached expert and how many, the most rows one has
+    };
+    std::vector<Run> runs_;        ///< a layer's launches over cached experts whose slots lie one behind the other
+    // A model's engine may have a prompt batch's cached experts multiplied in a launch for each class of rows, the
+    // slots found by their offsets (Mmq::mul_at()), in place of a launch for each run of slots that lie one behind
+    // the other and each class (Inkling 2 on Turing by default, not with --no-prompt-int8; STRATA_POLY_EXPERT_TILES=0
+    // turns it off).  The int8 products only, whose rows do not depend on the launch: the same numbers in fewer
+    // launches.
+    bool expert_tiles_ = false;
+    int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
+    std::vector<int32_t> chan_;    ///< a layer's cached experts in the order of their slots
+    std::vector<uint8_t> sent_;
+    // A call that copies only the experts it routes to leaves some of those outside VRAM to the CPU (moe_rows()).
+    std::vector<uint8_t> on_cpu_;  ///< per expert of the layer: the CPU's
+    std::vector<int32_t> spare_;   ///< the layer's routed experts outside VRAM, the fewest tokens' first
+    std::vector<CpuExpert> host_;  ///< their uses, by token
+    double share_[5] = {0.25, 0.25, 0.25, 0.25, 0.25};   ///< the CPU's share of spare_, by the call's tokens:
+                                                         ///< under 64, from 64, 128, 256 and 512
+    std::unique_ptr<Workers> stagers_;   ///< fill the staging buffers meanwhile
+
+    // The cache follows what is written (follow()).  It is filled for the average answer; while one is written,
+    // the experts it keeps routing to and the cache lacks are copied over the cached ones it uses least, by a
+    // thread and a stream of their own.
+    struct Swap;
+    struct Pick {
+        int il = -1, e = 0;
+        float recent = 0;
+        int64_t prior = 0;
+    };
+    std::unique_ptr<Swap[]> swap_;   ///< the experts on their way, opt_.expert_swaps at most
+    int n_swap_ = 0, n_trade_ = 0;
+    size_t slot_max_ = 0;            ///< the largest expert of the cache
+    void* swap_st_ = nullptr;        ///< the stream of their uploads
+    std::atomic<int64_t> swap_htod_bytes_{0};
+    std::atomic<int64_t> swap_htod_count_{0};
+    std::thread follower_;
+    static constexpr int kSwapPins = 2;
+    uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
+    void* swap_pin_ev_[kSwapPins] = {};   ///< each one's last upload
+    struct Refill {
+        int il, e;
+        uint8_t* slot;
+    };
+    std::vector<Refill> refill_;   ///< empty slots of the cache the follower is to fill (grow_cache(later))
+    /// with Options::ram_experts_mib: the CPU's experts read through the mapping, whose pages stay in the working set
+    /// (ram_keep(), at the load and after a long prompt); the others come from pool_
+    std::vector<uint8_t> kept_;
+    size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
+    bool bounded_pinned_ = false;   ///< --lock-experts combined with --ram-experts-mib >= 0
+    std::vector<std::pair<void*, uint64_t>> pinned_host_ranges_;   ///< host buffers locked via lock_resident_ranges()
+    void rekeep();
+    struct FileView {
+        const uint8_t* base;
+        size_t bytes;
+        std::string path;
+    };
+    std::vector<FileView> views_;   ///< the mapped files, for read_file()
+    // With Options::ram_experts_mib, the experts outside kept_ that an answer gives the CPU: read from the files into
+    // slots of this memory (gate | up | down, as a card's slot).  Through the mapping they stayed in the working set
+    // until trim(), and a long answer brought nearly all back.  kept_ and the slots fill the budget from the load
+    // on, so the working set stays where the load left it.
+    std::unique_ptr<uint8_t[]> pool_;
+    // The slots come in a size for each size of expert, side by side, each size with its share of the budget and a
+    // clock of its own.  Every slot the size of the largest one, Qwen3.6's 6 GiB held 3263 of its experts where
+    // their own sizes held 4625: one of its 41 layers has experts of 1.88 MiB, 37 of 1.30.
+    struct PoolSize {
+        size_t bytes;   ///< a slot's, in whole cache lines
+        size_t at;      ///< where the first one starts in pool_
+        size_t first;   ///< its number
+        size_t n;
+        size_t hand;    ///< pool_victim()'s, within these
+        size_t nprot;   ///< of these, held (pool_prot_)
+        size_t prot_max;
+    };
+    std::vector<PoolSize> pool_sizes_;
+    std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
+    size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the slots take; kept_ has the rest
+    bool pool_uncached_ = false;          ///< a cgroup's limit is the tightest: read_file() goes past the file cache
+    uint8_t* pool_at(size_t v) const;
+    size_t pool_slot_of(int il, const uint8_t* p) const;
+    std::vector<uint8_t> pool_pin_;     ///< per slot: an upload to the card copies it (follow_loop())
+    const uint8_t* pool_has(int il, int e) const;
+    std::vector<int32_t> pool_of_;      ///< per (layer, expert): its slot, or -1
+    std::vector<int64_t> pool_who_;     ///< per slot: layer * n_expert + expert, or -1
+    std::vector<uint64_t> pool_tick_;   ///< per slot: the call that used it last
+    std::vector<uint8_t> pool_ref_;     ///< per slot: used since pool_victim()'s hand came by
+    // An expert read into a slot (missed, or read ahead) is on trial until a later call uses it, which holds it
+    // (pool_prot_).  The clock takes the trial slots it comes to, and passes the held ones that were used since
+    // it last came by; one that was not goes back on trial while more than prot_max of its size are held.  With every
+    // slot alike, the reads ahead that went unused (a third of them) pushed out experts later tokens used.  One clock
+    // whose reads ahead come in unmarked missed half as often with all the budget in slots, but the file cache kept a
+    // second copy of what the slots held and pushed out what they did not: the laptop read 7.5 GiB from its disk in
+    // an answer's 35 seconds, where kept_'s pages through the mapping are the file cache's own.
+    std::vector<uint8_t> pool_prot_;
+    size_t pool_victim(int il);
+    uint64_t pool_now_ = 0;
+    struct PoolRead {
+        size_t e;
+        int32_t s;
+        bool ok;
+    };
+    std::vector<PoolRead> pool_reads_;   ///< pool_take()'s experts to read into their slots now
+    void pool_take(const Layer& L, int il, CpuExpert* host, int n);
+    void pool_read(const Layer& L, PoolRead& r);
+    void pool_fill();
+    int first_moe_layer() const;
+    // The prompt's own uses of each expert since trim() (moe_rows()), and its rows: after a long one, the answer's
+    // first call has the slots take the experts it used most (pool_reseed()).
+    std::vector<float> prompt_use_;
+    int64_t prompt_rows_ = 0;
+    void pool_reseed();
+    // Read ahead: moe_router() also scores the next MoE layer's router on this layer's input (on the card, copied to
+    // h_ahead_ before ev_, a part of a window apiece, as ev_row_; a head recorded as a graph copies it too), and
+    // moe() hands that layer's likeliest experts that the CPU would read from the files to pool_threads_ before
+    // this layer's are computed.
+    // A slot being read is pool_state_ 1 (2: the read failed); its layer's call waits for it.
+    int prefetch_k_ = 0;   ///< the next MoE layer's guessed top k
+    float* ahead_dev_ = nullptr;
+    float* h_ahead_ = nullptr;
+    std::unique_ptr<std::atomic<uint8_t>[]> pool_state_;
+    struct PoolJob {   ///< a piece of an expert's read into its slot, or with s = kTouch / kDrop pages of the mapping
+        uint8_t* dst;
+        const uint8_t* src;
+        size_t n;
+        int32_t s;
+    };
+    static constexpr int32_t kTouch = -1, kDrop = -2;
+    std::deque<PoolJob> pool_jobs_;
+    /// kTouch / kDrop jobs, taken when pool_jobs_ is empty: in the first answer after the load the cache traded
+    /// 2,700 experts, and their page work ahead of the reads held the reads a call waited for up
+    std::deque<PoolJob> pool_pages_;
+    std::unique_ptr<std::atomic<int>[]> pool_pending_;      ///< per slot: its pieces not read yet
+    std::unique_ptr<std::atomic<uint8_t>[]> pool_failed_;   ///< per slot: a piece of it failed
+    void pool_queue(const Layer& L, size_t e, int32_t s, bool first);
+    std::mutex pool_m_;
+    std::atomic<int> pool_n_{0};   ///< the jobs in pool_jobs_ and pool_pages_, which pool_loop() spins on
+    std::condition_variable pool_cv_;
+    bool pool_quit_ = false;
+    std::vector<std::thread> pool_threads_;
+    void pool_ahead(int j, int n, size_t part, int k);
+    void pool_loop();
+    void pool_run(const PoolJob& job);
+    bool pool_help();
+    std::mutex swap_m_;
+    std::condition_variable swap_cv_;
+    bool swap_quit_ = false;
+    std::string swap_error_;         ///< why the thread stopped; follow() throws it
+    std::vector<float> recent_;      ///< per (layer, expert): its uses by written tokens, halved every swap_half()
+    std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
+    std::vector<Pick> in_, out_;     ///< per trade number: the experts to bring in, and the ones to give up
+    std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
+
+    int64_t pos_ = 0;
+    const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())
+    std::vector<Image> images_;          ///< the sequence's pictures, by row
+    uint64_t images_set_ = 0;            ///< counts images(): what was derived from an earlier list is stale
+    std::vector<int64_t> use_, prior_;   ///< routed count per (layer, expert): this run, and the profile's
+    Stats stats_;
+    bool stream_stage_ = false;         ///< opt-in streaming CPU stores into the existing expert upload buffers
+
+    // T-MAC bit-plane LUT store for RAM-resident cold experts (--cold-lut / --cold-q2-lut).
+    struct ColdLutEntry {
+        const uint8_t* gate = nullptr;
+        const uint8_t* up = nullptr;
+        const uint8_t* down = nullptr;
+        strata::quant::TmacFormat gu_fmt{};
+        strata::quant::TmacFormat u_fmt{};
+        strata::quant::TmacFormat d_fmt{};
+    };
+    std::unique_ptr<uint8_t[]> cold_lut_buf_;
+    std::vector<ColdLutEntry> cold_lut_entries_;
+    int cold_lut_count_ = 0;
+    size_t cold_lut_bytes_ = 0;
+    size_t cold_lut_orig_bytes_ = 0;
+    double cold_lut_repack_s_ = 0.0;
+    void build_cold_lut(size_t budget_bytes = SIZE_MAX, const std::vector<std::pair<int, int>>* only_experts = nullptr);
+    bool has_cold_lut(int il, int e) const {
+        return !cold_lut_entries_.empty() &&
+               cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
+    }
+    bool attach_cold_lut(int il, int e, CpuExpert& ce) const;
+
+private:
+    void activate_cold_pool(size_t slots, size_t alloc_bytes,
+                            const std::vector<PoolClassPlan>* commit_classes = nullptr);
+    bool init_unbounded_cold_pool(bool lazy);
+};
+
+extern template void verify_poly_options_abi<sizeof(Options), kPolyEngineAbiRev>(const PolyOptionsAbiLayout&,
+                                                                                 const char*);
+extern template void verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stats), sizeof(Engine),
+                                            kPolyEngineAbiRev>(const Engine*, const PolyEngineAbiLayout&, const char*);
+
+inline void Engine::check_tu_abi(const char* tu_name) const {
+    const char* const base = reinterpret_cast<const char*>(this);
+    const PolyEngineAbiLayout layout{
+        poly_options_abi_layout(opt_),
+        sizeof(Layer),
+        sizeof(Stats),
+        sizeof(Engine),
+        static_cast<size_t>(reinterpret_cast<const char*>(&opt_) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&dg_) - base),
+        static_cast<size_t>(reinterpret_cast<const char*>(&split_) - base),
+    };
+    verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stats), sizeof(Engine), kPolyEngineAbiRev>(
+        this, layout, tu_name);
+}
+
+}  // namespace strata::poly
