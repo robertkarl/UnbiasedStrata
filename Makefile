@@ -115,3 +115,16 @@ else
 	      $(COMPILER_FLAGS) -DCMAKE_CUDA_COMPILER=$(NVCC) "-DCMAKE_CUDA_ARCHITECTURES=$(HY4_CUDA_ARCHS)"
 endif
 	cmake --build $(HY4_DIR) -j $(JOBS) --target strata-hy4
+
+# Qwen4 uses the PolyStrata CUDA runtime at a different kernel ABI from strata-poly.
+# Build it in its own CMake project, alongside the fork's HTTP front end.
+.PHONY: qwen4 qwen4-engine
+qwen4: frontend qwen4-engine
+
+qwen4-engine:
+	@test -n "$(NVCC)" || { echo "Qwen4 needs nvcc on Linux"; exit 1; }
+	cmake -S third_party/polystrata-qwen4 -B $(BUILD_DIR)-qwen4 -DCMAKE_BUILD_TYPE=Release \
+	      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_COMPILER=$(NVCC) \
+	      "-DCMAKE_CUDA_ARCHITECTURES=$(CUDA_ARCHS)" $(COMPILER_FLAGS) $(PORTABLE_FLAG) \
+	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))-frontend/bin $(CMAKE_EXTRA)
+	cmake --build $(BUILD_DIR)-qwen4 -j $(JOBS) --target strata-poly
