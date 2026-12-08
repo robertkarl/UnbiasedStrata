@@ -33,6 +33,8 @@ Without PolyStrata either.
 Use at your own risk. Works on my machine.
 
 
+For Qwen4-35B-A3B on CUDA, `make qwen4 CUDA_ARCHS=89` builds the RTX 4090 runner and the UnbiasedStrata HTTP server. The runner accepts split GGUFs and supports MTP and DFlash2. [Build, launch and validation commands](bench/correctness/qwen4-35b-a3b.md)
+
 # AI generate nonsense from here on out
 
 

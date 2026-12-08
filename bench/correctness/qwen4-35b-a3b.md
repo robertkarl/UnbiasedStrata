@@ -1,6 +1,19 @@
 # Qwen4-35B-A3B bring-up
 
-Strata reads the two-shard Unsloth UD-IQ4_XS checkpoint and computes its per-layer n-gram embeddings (Engram). Native transformer execution still requires the 2,048-wide hyper-connection, GDN, attention and MoE paths. The Python tokenizer supports the GGUF's `qwen4` pre-tokenizer. The server's pinned llama.cpp still needs its vocabulary backport. [Model configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) · [llama.cpp Qwen4 change](https://github.com/ggml-org/llama.cpp/commit/74e7f44650e264c311e777cd894e24f9847dc050)
+The CUDA runner executes the Qwen4 target, its embedded MTP head and the optional RadixArk DFlash2 drafter. The UnbiasedStrata server reads vocabulary and chat-template metadata from the same GGUF. Qwen4's tokenizer tries a whole-piece vocabulary match before BPE. [Model configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) · [llama.cpp tokenizer change](https://github.com/ggml-org/llama.cpp/commit/74e7f44650e264c311e777cd894e24f9847dc050)
+
+On a 4090, initialize the llama.cpp submodule and run the following from the fork root. Set `MODEL` to shard one of the Unsloth UD-IQ4_XS GGUF, with shard two beside it. Set `DRAFT` to the RadixArk DFlash2 directory if using the external drafter.
+
+```sh
+make qwen4 CUDA_ARCHS=89
+build-frontend/bin/unbiased-strata --engine strata-poly-qwen4 -m "$MODEL" --jinja --port 8080 -- \
+    --max-context 18432 --kv q8_0 --lookup 0 --tail-skip 0 --defer-rank -1 --route-top 0 \
+    --threads 8 --conversation-cache-mib 0
+# For DFlash2 append --draft-model "$DRAFT" to the engine options above.
+python3 frontend/tests/qwen4_chat.py http://127.0.0.1:8080
+```
+
+The CUDA runner has its own build directory because its graph and speculative-decoding interfaces depend on the newer PolyStrata kernels. The fork history preserves the authors and source commits of the Qwen4 and DFlash2 backports. Shared engine sources are pinned to [PolyStrata d7b01bbf](https://github.com/simplexai-labs/PolyStrata/tree/d7b01bbf337f03a2e5c20bdeffaea25ace897a28/engine).
 
 | GGUF property | Flash-Next | Qwen4-35B-A3B |
 | --- | ---: | ---: |
