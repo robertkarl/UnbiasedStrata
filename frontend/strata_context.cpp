@@ -1574,6 +1574,13 @@ void strata_context::set_mmproj_swap(const std::string & worker_exe, const std::
 
 bool strata_context::load(common_params & params, std::string & err) {
     auto & I = *impl;
+    if (I.engine_is_qwen4) {
+        auto & defaults = params.default_template_kwargs;
+        if (!defaults.count("enable_thinking") && defaults.count("reasoning_effort") &&
+            json::parse(defaults.at("reasoning_effort")) == "off") {
+            defaults["enable_thinking"] = "false";
+        }
+    }
     if (I.engine_is_hy4) {
         auto & defaults = params.default_template_kwargs;
         if (defaults.count("enable_thinking") && defaults.at("enable_thinking") == "false") {
@@ -1839,6 +1846,17 @@ void strata_context::init_routes(server_http_context & http) {
     // a control token's text inside a message stays text (literals.hpp): marked before the template renders,
     // unmarked after, and the spans it covered are tokenized as text
     auto parse_chat = [I](json & body, std::vector<raw_buffer> & files, std::vector<std::pair<size_t, size_t>> & plain) {
+        if (I->engine_is_qwen4) {
+            auto kwargs = body.value("chat_template_kwargs", json::object());
+            // Common's generic default enables thinking. Qwen4 requires its boolean
+            // to agree with an explicit effort, including when a request overrides a server default.
+            if (!kwargs.contains("enable_thinking")) {
+                auto effort = body.value("reasoning_effort", kwargs.value("reasoning_effort", std::string()));
+                if (!effort.empty()) {
+                    body["chat_template_kwargs"]["enable_thinking"] = effort != "off" && effort != "none";
+                }
+            }
+        }
         if (I->engine_is_hy4) {
             auto kwargs = body.value("chat_template_kwargs", json::object());
             std::string effort = json_value(body, "reasoning_effort", json_value(kwargs, "reasoning_effort", std::string()));
