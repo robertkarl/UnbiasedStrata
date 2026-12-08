@@ -2276,6 +2276,25 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
   endforeach()
   add_subdirectory(${STRATA_GGML_DIR} ${CMAKE_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
 
+  # Qwen4 shares Qwen3.5's split but permits a direct vocabulary hit before BPE.
+  # Build the upstream tokenizer backport out of tree to keep the submodule clean.
+  set(_vocab_src "${STRATA_GGML_DIR}/src/llama-vocab.cpp")
+  file(STRINGS "${_vocab_src}" _supports_qwen4 REGEX "tokenizer_pre == \"qwen4\"")
+  if(NOT _supports_qwen4)
+    set(_vocab_dir "${CMAKE_CURRENT_BINARY_DIR}/qwen4-vocab")
+    find_package(Git REQUIRED)
+    add_custom_command(OUTPUT "${_vocab_dir}/llama-vocab.cpp"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_vocab_dir}"
+      COMMAND ${CMAKE_COMMAND} -E copy "${_vocab_src}" "${_vocab_dir}/llama-vocab.cpp"
+      COMMAND ${CMAKE_COMMAND} -E chdir "${_vocab_dir}" ${GIT_EXECUTABLE} apply --no-index
+              "${CMAKE_CURRENT_SOURCE_DIR}/frontend/qwen4-vocab.patch"
+      DEPENDS "${_vocab_src}" frontend/qwen4-vocab.patch VERBATIM)
+    set_source_files_properties("${_vocab_src}" TARGET_DIRECTORY llama PROPERTIES HEADER_FILE_ONLY TRUE)
+    set_source_files_properties("${_vocab_dir}/llama-vocab.cpp" TARGET_DIRECTORY llama
+                                PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+    target_sources(llama PRIVATE "${_vocab_dir}/llama-vocab.cpp")
+  endif()
+
   # The engine-agnostic files of llama.cpp's tools/server, compiled as they are from the submodule: the HTTP layer,
   # the task queue, the task and result types with their OpenAI JSON, request parsing and SSE formatting, the request
   # schema, the resumable-stream pipe. server-context.cpp, the part bound to llama_context, is replaced by

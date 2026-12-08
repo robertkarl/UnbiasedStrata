@@ -239,6 +239,7 @@ struct strata_context_impl {
     std::string              engine_exe;
     std::vector<std::string> engine_args;
     bool                     engine_is_poly = false;
+    bool                     engine_is_qwen4 = false;
     bool                     engine_is_hy4 = false;
     bool                     engine_is_ik2 = false;
     bool                     engine_is_inkling_metal = false;
@@ -253,6 +254,7 @@ struct strata_context_impl {
         if (engine_is_hy4) return "strata-hy4";
         if (engine_is_inkling_metal) return "strata-inkling";
         if (engine_is_ik2) return "strata-ik2";
+        if (engine_is_qwen4) return "strata-poly-qwen4";
         return engine_is_poly ? "strata-poly" : "strata";
     }
 
@@ -1513,6 +1515,7 @@ bool strata_context::start_engine(const common_params & params, const std::strin
     impl->engine_args = engine_args;
     impl->engine_is_poly = engine_exe.find("strata-poly") != std::string::npos;
 
+    impl->engine_is_qwen4 = std::filesystem::path(engine_exe).filename() == "strata-poly-qwen4";
     const std::filesystem::path checkpoint(params.model.path);
     const bool is_pack = checkpoint.extension() == ".strata";
 #ifdef STRATA_INKLING_PACK
@@ -1522,15 +1525,18 @@ bool strata_context::start_engine(const common_params & params, const std::strin
     std::vector<std::string> argv;
     argv.push_back(engine_exe);
     argv.push_back("--serve");
-    if (is_pack) {
+    if (is_pack || impl->engine_is_qwen4) {
         // The child must execute the same pack whose vocabulary the front end reads.
         for (size_t i = 0; i < engine_args.size(); ++i) {
             if ((engine_args[i] == "--model" || engine_args[i] == "--native") &&
                 (i + 1 == engine_args.size() || engine_args[i + 1] != checkpoint)) {
-                err = "for .strata packs, -m selects the checkpoint for both the front end and the runner";
+                err = "-m selects the checkpoint for both the front end and the runner";
                 return false;
             }
         }
+    }
+    if (impl->engine_is_qwen4 && std::find(engine_args.begin(), engine_args.end(), "--model") == engine_args.end()) {
+        argv.insert(argv.end(), {"--model", checkpoint.string()});
     }
     if (impl->engine_is_inkling_metal) {
         argv.insert(argv.end(), {"--native", checkpoint.string()});
