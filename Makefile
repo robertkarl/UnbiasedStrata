@@ -125,6 +125,6 @@ qwen4-engine:
 	@test -n "$(NVCC)" || { echo "Qwen4 needs nvcc on Linux"; exit 1; }
 	cmake -S third_party/polystrata-qwen4 -B $(BUILD_DIR)-qwen4 -DCMAKE_BUILD_TYPE=Release \
 	      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_CUDA_COMPILER=$(NVCC) \
-	      "-DCMAKE_CUDA_ARCHITECTURES=$(CUDA_ARCHS)" $(COMPILER_FLAGS) $(PORTABLE_FLAG) \
+	      "-DCMAKE_CUDA_ARCHITECTURES=$(CUDA_ARCHS)" $(SM60_FLAG) $(COMPILER_FLAGS) $(PORTABLE_FLAG) \
 	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))-frontend/bin $(CMAKE_EXTRA)
 	cmake --build $(BUILD_DIR)-qwen4 -j $(JOBS) --target strata-poly
