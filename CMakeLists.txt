@@ -2289,6 +2289,8 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
       COMMAND ${CMAKE_COMMAND} -E chdir "${_vocab_dir}" ${GIT_EXECUTABLE} apply --no-index
               "${CMAKE_CURRENT_SOURCE_DIR}/frontend/qwen4-vocab.patch"
       DEPENDS "${_vocab_src}" frontend/qwen4-vocab.patch VERBATIM)
+    add_custom_target(strata_qwen4_vocab DEPENDS "${_vocab_dir}/llama-vocab.cpp")
+    add_dependencies(llama strata_qwen4_vocab)
     set_source_files_properties("${_vocab_src}" TARGET_DIRECTORY llama PROPERTIES HEADER_FILE_ONLY TRUE)
     set_source_files_properties("${_vocab_dir}/llama-vocab.cpp" TARGET_DIRECTORY llama
                                 PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
