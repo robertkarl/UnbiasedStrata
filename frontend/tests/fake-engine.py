@@ -18,7 +18,6 @@ Environment variables choose the answers, so one script covers the cases:
 """
 import os
 import queue
-import select
 import sys
 import threading
 import time
@@ -38,69 +37,44 @@ say("READY %s%s" % (env("FAKE_CONTEXT", "4096"), "" if env("FAKE_NO_STOP") else 
 first = True
 pending = []  # lines read while checking for STOP that are not STOP/QUIT
 
-if os.name == "nt":
-    # select.select() does not work on pipes on Windows; feed lines from a daemon thread.
-    _stdin_q = queue.Queue()
+# Read stdin on a daemon thread so non-blocking STOP checks work identically on Windows pipes and POSIX.
+_stdin_q = queue.Queue()
 
-    def _reader():
-        while True:
-            line = sys.stdin.readline()
-            if line == "":
-                _stdin_q.put(None)
-                return
-            _stdin_q.put(line.rstrip("\r\n"))
 
-    threading.Thread(target=_reader, daemon=True).start()
+def _reader():
+    for line in sys.stdin:
+        _stdin_q.put(line.rstrip("\r\n"))
+    _stdin_q.put(None)
 
-    def readline():
-        if pending:
-            return pending.pop(0)
-        item = _stdin_q.get()
+
+threading.Thread(target=_reader, daemon=True).start()
+
+
+def readline():
+    if pending:
+        return pending.pop(0)
+    item = _stdin_q.get()
+    if item is None:
+        os._exit(0)
+    return item
+
+
+def stop_requested():
+    """Consume what is readable now; True if a STOP was among it."""
+    stop = False
+    while True:
+        try:
+            item = _stdin_q.get_nowait()
+        except queue.Empty:
+            return stop
         if item is None:
-            sys.exit(0)
-        return item
-
-    def stop_requested():
-        """Consume what is readable now; True if a STOP was among it."""
-        stop = False
-        while True:
-            try:
-                item = _stdin_q.get_nowait()
-            except queue.Empty:
-                break
-            if item is None:
-                sys.exit(0)
-            if item == "STOP":
-                stop = True
-            elif item == "QUIT":
-                sys.exit(0)
-            else:
-                pending.append(item)
-        return stop
-else:
-    def readline():
-        if pending:
-            return pending.pop(0)
-        line = sys.stdin.readline()
-        if line == "":
-            sys.exit(0)
-        return line.rstrip("\r\n")
-
-    def stop_requested():
-        """Consume what is readable now; True if a STOP was among it."""
-        stop = False
-        while select.select([sys.stdin], [], [], 0)[0]:
-            line = sys.stdin.readline()
-            if line == "":
-                sys.exit(0)
-            line = line.rstrip("\r\n")
-            if line == "STOP":
-                stop = True
-            elif line == "QUIT":
-                sys.exit(0)
-            else:
-                pending.append(line)
-        return stop
+            os._exit(0)
+        if item == "STOP":
+            stop = True
+        elif item == "QUIT":
+            os._exit(0)
+        else:
+            pending.append(item)
 
 
 while True:

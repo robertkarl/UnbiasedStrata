@@ -11,17 +11,21 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #ifdef _WIN32
+// Windows: the child is started with CreateProcessW, assigned to a kill-on-close Job Object so a crashed or
+// force-killed server never orphans a loaded engine, and its stdout is drained by a dedicated reader thread.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -41,6 +45,15 @@ namespace strata_frontend {
 #ifdef _WIN32
 using engine_pid_t = DWORD;
 
+inline std::wstring widen_utf8(const std::string & s) {
+    if (s.empty()) return std::wstring();
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t) n, L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), &w[0], n);
+    return w;
+}
+
 inline std::string win_error_text(DWORD code) {
     char * msg = nullptr;
     const DWORD len = ::FormatMessageA(
@@ -52,58 +65,43 @@ inline std::string win_error_text(DWORD code) {
     return out;
 }
 
-inline std::string quote_win_arg(const std::string & arg) {
-    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos) {
+// Quote an argument following the Win32 C runtime / CommandLineToArgvW rules.
+inline std::wstring quote_win_arg(const std::wstring & arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
         return arg;
     }
-    std::string out;
-    out.push_back('"');
+    std::wstring out;
+    out.push_back(L'"');
     for (size_t i = 0; i < arg.size(); ++i) {
         size_t backslashes = 0;
-        while (i < arg.size() && arg[i] == '\\') {
+        while (i < arg.size() && arg[i] == L'\\') {
             ++backslashes;
             ++i;
         }
         if (i == arg.size()) {
-            out.append(backslashes * 2, '\\');
+            out.append(backslashes * 2, L'\\');
             break;
         }
-        if (arg[i] == '"') {
-            out.append(backslashes * 2 + 1, '\\');
-            out.push_back('"');
+        if (arg[i] == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
         } else {
-            out.append(backslashes, '\\');
+            out.append(backslashes, L'\\');
             out.push_back(arg[i]);
         }
     }
-    out.push_back('"');
+    out.push_back(L'"');
     return out;
 }
 
-inline bool child_running(std::atomic<HANDLE> & proc_slot, std::atomic<engine_pid_t> & pid_slot, std::string & why) {
-    HANDLE proc = proc_slot.load();
-    if (proc == nullptr) {
-        return false;
+// Match the POSIX wording for child exit; NTSTATUS codes (>= 0xC0000000) denote Windows exceptions.
+inline std::string win_exit_reason(DWORD code) {
+    if (code >= 0xC0000000u) {
+        char hex[16];
+        std::snprintf(hex, sizeof hex, "0x%08lX", (unsigned long) code);
+        return std::string("engine ended by exception ") + hex;
     }
-    const DWORD wr = ::WaitForSingleObject(proc, 0);
-    if (wr == WAIT_TIMEOUT) {
-        return true;
-    }
-    if (wr == WAIT_OBJECT_0) {
-        DWORD code = 0;
-        if (::GetExitCodeProcess(proc, &code)) {
-            why = "engine exited with code " + std::to_string(code);
-        } else {
-            why = "engine exited unexpectedly";
-        }
-    } else {
-        why = "WaitForSingleObject: " + win_error_text(::GetLastError());
-    }
-    if (proc_slot.compare_exchange_strong(proc, nullptr)) {
-        pid_slot.store(0);
-        ::CloseHandle(proc);
-    }
-    return false;
+    return "engine exited with code " + std::to_string((unsigned long) code);
 }
 #else
 using engine_pid_t = pid_t;
@@ -168,7 +166,7 @@ public:
         HANDLE to_child_r = nullptr, to_child_w = nullptr;
         HANDLE from_child_r = nullptr, from_child_w = nullptr;
         if (!::CreatePipe(&to_child_r, &to_child_w, &sa, 0) ||
-            !::CreatePipe(&from_child_r, &from_child_w, &sa, 0)) {
+            !::CreatePipe(&from_child_r, &from_child_w, &sa, 1 << 16)) {
             err = "CreatePipe: " + win_error_text(::GetLastError());
             if (to_child_r) ::CloseHandle(to_child_r);
             if (to_child_w) ::CloseHandle(to_child_w);
@@ -188,6 +186,7 @@ public:
             if (tail == ".py") {
                 const char * py = std::getenv("ENGINE_TEST_PYTHON");
                 if (!py || !*py) py = std::getenv("STRATA_PYTHON");
+                if (!py || !*py) py = std::getenv("PYTHON");
                 launch_exe = (py && *py) ? std::string(py) : std::string("python");
                 launch_args.clear();
                 launch_args.push_back(launch_exe);
@@ -199,29 +198,30 @@ public:
             }
         }
 
-        std::string cmdline;
+        std::wstring cmdline;
         for (size_t i = 0; i < launch_args.size(); ++i) {
-            if (i) cmdline.push_back(' ');
-            cmdline += quote_win_arg(launch_args[i]);
+            if (i) cmdline.push_back(L' ');
+            cmdline += quote_win_arg(widen_utf8(launch_args[i]));
         }
+        const std::wstring wexe = widen_utf8(launch_exe);
         if (cmdline.empty()) {
-            cmdline = quote_win_arg(launch_exe);
+            cmdline = quote_win_arg(wexe);
         }
-        std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
-        cmd_buf.push_back('\0');
+        std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
+        cmd_buf.push_back(L'\0');
 
-        STARTUPINFOA si{};
+        STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdInput  = to_child_r;
         si.hStdOutput = from_child_w;
         si.hStdError  = ::GetStdHandle(STD_ERROR_HANDLE);
         PROCESS_INFORMATION pi{};
-        const char * app_name = (launch_exe.find('\\') != std::string::npos || launch_exe.find('/') != std::string::npos)
-                                    ? launch_exe.c_str()
-                                    : nullptr;
-        const BOOL ok = ::CreateProcessA(
-            app_name, cmd_buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+        const wchar_t * app_name = (launch_exe.find('\\') != std::string::npos || launch_exe.find('/') != std::string::npos)
+                                       ? wexe.c_str()
+                                       : nullptr;
+        const BOOL ok = ::CreateProcessW(
+            app_name, cmd_buf.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
         ::CloseHandle(to_child_r);
         ::CloseHandle(from_child_w);
         if (!ok) {
@@ -230,12 +230,31 @@ public:
             ::CloseHandle(from_child_r);
             return false;
         }
+        // Tie the child to a kill-on-close Job Object so a crashed or force-killed server never orphans the engine.
+        HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+        if (job != nullptr) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+            li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
+            ::AssignProcessToJobObject(job, pi.hProcess);
+        }
+        ::ResumeThread(pi.hThread);
         ::CloseHandle(pi.hThread);
-        proc_   = pi.hProcess;
+        {
+            std::lock_guard<std::mutex> plock(proc_mu_);
+            proc_ = pi.hProcess;
+            job_  = job;
+        }
         pid_    = pi.dwProcessId;
         in_h_   = to_child_w;
         out_h_  = from_child_r;
+        {
+            std::lock_guard<std::mutex> lock(buf_mu_);
+            eof_ = false;
+            buf_.clear();
+        }
         alive_  = true;
+        reader_ = std::thread([this]() { reader_loop(); });
         return true;
 #else
         int to_child[2], from_child[2];
@@ -382,7 +401,15 @@ public:
     // Stop the engine: QUIT, up to 10 s for it to leave, then force terminate. Safe against reap_exit() on another thread.
     void quit() {
 #ifdef _WIN32
-        HANDLE proc = proc_.exchange(nullptr);
+        HANDLE proc = nullptr;
+        HANDLE job = nullptr;
+        {
+            std::lock_guard<std::mutex> plock(proc_mu_);
+            proc = proc_;
+            proc_ = nullptr;
+            job = job_;
+            job_ = nullptr;
+        }
         pid_.store(0);
         if (proc != nullptr) {
             send("QUIT\n");
@@ -393,7 +420,12 @@ public:
             }
             ::CloseHandle(proc);
         }
-        if (in_h_  != nullptr) { ::CloseHandle(in_h_);  in_h_  = nullptr; }
+        if (in_h_ != nullptr) { ::CloseHandle(in_h_); in_h_ = nullptr; }
+        if (job != nullptr) { ::CloseHandle(job); }
+        if (reader_.joinable()) {
+            // Child is gone so its stdout pipe handle is closed and ReadFile returns EOF.
+            reader_.join();
+        }
         if (out_h_ != nullptr) { ::CloseHandle(out_h_); out_h_ = nullptr; }
         alive_ = false;
 #else
@@ -421,16 +453,37 @@ public:
     // Non-blocking: has the child exited? `why` names the signal or code.
     bool reap_exit(std::string & why) {
 #ifdef _WIN32
-        if (child_running(proc_, pid_, why)) {
+        std::lock_guard<std::mutex> plock(proc_mu_);
+        if (proc_ == nullptr) {
+            alive_ = false;
+            return true;
+        }
+        const DWORD wr = ::WaitForSingleObject(proc_, 0);
+        if (wr == WAIT_TIMEOUT) {
             return false;
         }
+        if (wr == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            if (::GetExitCodeProcess(proc_, &code)) {
+                why = win_exit_reason(code);
+            } else {
+                why = "engine exited unexpectedly";
+            }
+        } else {
+            why = "WaitForSingleObject: " + win_error_text(::GetLastError());
+        }
+        ::CloseHandle(proc_);
+        proc_ = nullptr;
+        pid_.store(0);
+        alive_ = false;
+        return true;
 #else
         if (child_running(pid_, why)) {
             return false;
         }
-#endif
         alive_ = false;
         return true;
+#endif
     }
 
     bool alive() const { return alive_; }
@@ -484,6 +537,58 @@ private:
 #endif
     }
 
+#ifdef _WIN32
+    // Dedicated reader thread: anonymous pipes on Windows cannot be polled without busy-waiting.
+    void reader_loop() {
+        char chunk[65536];
+        while (true) {
+            DWORD n = 0;
+            if (!::ReadFile(out_h_, chunk, sizeof chunk, &n, nullptr) || n == 0) {
+                break;
+            }
+            std::lock_guard<std::mutex> lock(buf_mu_);
+            buf_.append(chunk, (size_t) n);
+            buf_cv_.notify_all();
+        }
+        std::lock_guard<std::mutex> lock(buf_mu_);
+        eof_ = true;
+        buf_cv_.notify_all();
+    }
+
+    // 1: a line; 0: timeout; -1: EOF/error
+    int read_line(std::string & line, int timeout_ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
+        std::unique_lock<std::mutex> lock(buf_mu_);
+        while (true) {
+            const size_t nl = buf_.find('\n');
+            if (nl != std::string::npos) {
+                line.assign(buf_, 0, nl);
+                buf_.erase(0, nl + 1);
+                while (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                return 1;
+            }
+            if (eof_ || !reader_.joinable()) {
+                // EOF: the engine closed stdout. Hand out what is buffered without a newline, then -1.
+                if (!buf_.empty()) {
+                    line.swap(buf_);
+                    buf_.clear();
+                    while (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    return 1;
+                }
+                alive_ = false;
+                return -1;
+            }
+            if (buf_cv_.wait_until(lock, deadline) == std::cv_status::timeout &&
+                buf_.find('\n') == std::string::npos && !eof_) {
+                return 0;
+            }
+        }
+    }
+#else
     // 1: a line; 0: timeout; -1: EOF/error
     int read_line(std::string & line, int timeout_ms) {
         const int64_t deadline = now_ms() + timeout_ms;
@@ -497,48 +602,6 @@ private:
                 }
                 return 1;
             }
-#ifdef _WIN32
-            if (out_h_ == nullptr) {
-                return -1;
-            }
-            DWORD avail = 0;
-            if (!::PeekNamedPipe(out_h_, nullptr, 0, nullptr, &avail, nullptr)) {
-                if (!buf_.empty()) {
-                    line.swap(buf_);
-                    buf_.clear();
-                    while (!line.empty() && line.back() == '\r') {
-                        line.pop_back();
-                    }
-                    return 1;
-                }
-                alive_ = false;
-                return -1;
-            }
-            if (avail == 0) {
-                const int64_t left = timeout_ms <= 0 ? 0 : (deadline - now_ms());
-                if (left <= 0) {
-                    return 0;
-                }
-                ::Sleep((DWORD) std::min<int64_t>(left, 5));
-                continue;
-            }
-            char chunk[65536];
-            const DWORD to_read = (DWORD) std::min<size_t>(avail, sizeof chunk);
-            DWORD n = 0;
-            if (!::ReadFile(out_h_, chunk, to_read, &n, nullptr) || n == 0) {
-                if (!buf_.empty()) {
-                    line.swap(buf_);
-                    buf_.clear();
-                    while (!line.empty() && line.back() == '\r') {
-                        line.pop_back();
-                    }
-                    return 1;
-                }
-                alive_ = false;
-                return -1;
-            }
-            buf_.append(chunk, (size_t) n);
-#else
             if (out_fd_ < 0) {
                 return -1;
             }
@@ -571,9 +634,9 @@ private:
                 return -1;
             }
             buf_.append(chunk, (size_t) n);
-#endif
         }
     }
+#endif
 
     void parse_info(const std::string & kv) {
         size_t i = 0;
@@ -624,10 +687,16 @@ private:
     }
 
 #ifdef _WIN32
-    std::atomic<HANDLE> proc_{nullptr};
+    std::mutex proc_mu_;
+    HANDLE proc_   = nullptr;
+    HANDLE job_    = nullptr;
     std::atomic<engine_pid_t> pid_{0};
     HANDLE in_h_   = nullptr;
     HANDLE out_h_  = nullptr;
+    std::thread reader_;
+    std::mutex buf_mu_;
+    std::condition_variable buf_cv_;
+    bool eof_      = false;
 #else
     std::atomic<pid_t> pid_{-1};
     int in_fd_   = -1;

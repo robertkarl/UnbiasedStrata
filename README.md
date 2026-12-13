@@ -87,28 +87,18 @@ make test
 make build CUDA_ARCHS=89                                        # 6m40 on 16 cores, 557 MB, 0 warnings
 ```
 
-Windows — Visual Studio 2022 (MSVC) + CUDA 12.x / 13.x (PowerShell):
+Windows — Visual Studio 2022+ (C++ workload), CUDA 12.x / 13.x, Python 3 (PowerShell):
 
 ```powershell
 git clone https://github.com/robertkarl/UnbiasedStrata; Set-Location UnbiasedStrata
 git submodule update --init
-
-# Frontend + tests only (no GPU required):
-cmake -S . -B build-frontend -G "Visual Studio 17 2022" -A x64 -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF
-cmake --build build-frontend --config Release --target unbiased-strata engine_test hy4_sampling_test literals_test picture_cache_test -- /m
-.\build-frontend\Release\engine_test.exe frontend\tests\fake-engine.py
-.\build-frontend\Release\hy4_sampling_test.exe
-.\build-frontend\Release\literals_test.exe
-.\build-frontend\Release\picture_cache_test.exe
-python frontend\tests\e2e.py build-frontend\Release\unbiased-strata.exe
-
-# Full CUDA engines + frontend (replace 86 with your GPU compute capability, e.g. 89 for RTX 4090):
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON `
-  -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_TESTS=OFF `
-  "-DCMAKE_CUDA_ARCHITECTURES=86"
-cmake --build build --config Release --target strata strata-poly strata-dsv41 strata_kq unbiased-strata -- /m
+.\make.ps1 test                    # front end + unit tests + e2e.py against fake engine; no GPU needed
+.\make.ps1 build -CudaArchs 86     # build\bin\{strata,strata-poly,strata-dsv41,unbiased-strata}.exe, strata_kq.dll
 ```
+
+`make.ps1` uses the Makefile's CMake flags with Ninja, auto-probes the newest MSVC toolset accepted by `nvcc`, and
+links the shared CUDA runtime beside `build\bin`. The front end launches the engine with `CreateProcessW` inside a
+kill-on-close Job Object so a crashed or terminated server never orphans an engine process.
 
 ## Run
 

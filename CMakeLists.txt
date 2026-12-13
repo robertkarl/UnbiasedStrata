@@ -2274,12 +2274,12 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
              LLAMA_USE_PREBUILT_UI LLAMA_OPENSSL LLAMA_LLGUIDANCE LLAMA_ALL_WARNINGS LLAMA_CURL)
     set(${_o} OFF CACHE BOOL "" FORCE)
   endforeach()
-  # llama.cpp targets assume C++17 (u8"..." literals as const char* on MSVC); scope C++17 to the
-  # llama.cpp subdirectory without changing Strata's own C++20 targets.
-  set(_strata_prev_cxx_standard ${CMAKE_CXX_STANDARD})
-  set(CMAKE_CXX_STANDARD 17)
+  # MSVC reports __cplusplus == 199711L unless /Zc:__cplusplus is set, which causes llama-chat.cpp's
+  # C++20 u8-literal guard (LU8) to take the C++17 branch and fail to compile under C++20.
+  if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>)
+  endif()
   add_subdirectory(${STRATA_GGML_DIR} ${CMAKE_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
-  set(CMAKE_CXX_STANDARD ${_strata_prev_cxx_standard})
 
   # The engine-agnostic files of llama.cpp's tools/server, compiled as they are from the submodule: the HTTP layer,
   # the task queue, the task and result types with their OpenAI JSON, request parsing and SSE formatting, the request

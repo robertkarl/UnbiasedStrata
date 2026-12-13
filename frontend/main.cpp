@@ -84,15 +84,60 @@ void usage() {
         "      -- --model Qwen3.6-35B-A3B-UD-Q3_K_M.gguf --max-context 32768\n");
 }
 
-std::string self_dir() {
 #ifdef _WIN32
-    char buf[MAX_PATH];
-    const DWORD n = ::GetModuleFileNameA(nullptr, buf, (DWORD) sizeof buf);
-    if (n == 0 || n >= sizeof buf) {
+std::wstring widen_utf8(const std::string & s) {
+    if (s.empty()) return std::wstring();
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t) n, L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), &w[0], n);
+    return w;
+}
+
+std::string self_dir() {
+    std::vector<wchar_t> wbuf(32768);
+    const DWORD n = ::GetModuleFileNameW(nullptr, wbuf.data(), (DWORD) wbuf.size());
+    if (n == 0 || n >= wbuf.size()) {
         return ".";
     }
-    return std::filesystem::path(buf).parent_path().string();
-#elif defined(__APPLE__)
+    const int m = ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), (int) n, nullptr, 0, nullptr, nullptr);
+    if (m <= 0) {
+        return ".";
+    }
+    std::string p((size_t) m, '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), (int) n, &p[0], m, nullptr, nullptr);
+    const size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? "." : p.substr(0, slash);
+}
+
+bool file_exists(const std::string & p) {
+    const std::wstring w = widen_utf8(p);
+    if (w.empty()) return false;
+    const DWORD attr = ::GetFileAttributesW(w.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool file_readable(const std::string & p) {
+    const std::wstring w = widen_utf8(p);
+    return !w.empty() && ::_waccess(w.c_str(), 4) == 0;
+}
+
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            signal_handler(SIGINT);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#else
+std::string self_dir() {
+#ifdef __APPLE__
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     std::vector<char> path(size);
@@ -112,29 +157,11 @@ std::string self_dir() {
 }
 
 bool file_exists(const std::string & p) {
-#ifdef _WIN32
-    const DWORD attr = ::GetFileAttributesA(p.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-#else
     return ::access(p.c_str(), X_OK) == 0;
-#endif
 }
 
 bool file_readable(const std::string & p) {
-#ifdef _WIN32
-    return ::_access(p.c_str(), 4) == 0;
-#else
     return ::access(p.c_str(), R_OK) == 0;
-#endif
-}
-
-#ifdef _WIN32
-BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
-    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
-        signal_handler(SIGINT);
-        return TRUE;
-    }
-    return FALSE;
 }
 #endif
 
@@ -197,14 +224,20 @@ int main(int argc, char ** argv) {
         usage();
         return 2;
     }
-    if (engine_exe.find('/') == std::string::npos && engine_exe.find('\\') == std::string::npos) {
-        const std::filesystem::path base = std::filesystem::path(self_dir()) / engine_exe;
-        if (file_exists(base.string())) {
-            engine_exe = base.string();
+    if (engine_exe.find_first_of("/\\:") == std::string::npos) {
+        const std::string sep =
+#ifdef _WIN32
+            "\\";
+#else
+            "/";
+#endif
+        const std::string beside = self_dir() + sep + engine_exe;
+        if (file_exists(beside)) {
+            engine_exe = beside;
         }
 #ifdef _WIN32
-        else if (file_exists(base.string() + ".exe")) {
-            engine_exe = base.string() + ".exe";
+        else if (file_exists(beside + ".exe")) {
+            engine_exe = beside + ".exe";
         }
 #endif
     }
