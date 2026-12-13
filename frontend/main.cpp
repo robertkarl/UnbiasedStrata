@@ -28,11 +28,23 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -73,7 +85,14 @@ void usage() {
 }
 
 std::string self_dir() {
-#ifdef __APPLE__
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    const DWORD n = ::GetModuleFileNameA(nullptr, buf, (DWORD) sizeof buf);
+    if (n == 0 || n >= sizeof buf) {
+        return ".";
+    }
+    return std::filesystem::path(buf).parent_path().string();
+#elif defined(__APPLE__)
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     std::vector<char> path(size);
@@ -93,8 +112,31 @@ std::string self_dir() {
 }
 
 bool file_exists(const std::string & p) {
+#ifdef _WIN32
+    const DWORD attr = ::GetFileAttributesA(p.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
     return ::access(p.c_str(), X_OK) == 0;
+#endif
 }
+
+bool file_readable(const std::string & p) {
+#ifdef _WIN32
+    return ::_access(p.c_str(), 4) == 0;
+#else
+    return ::access(p.c_str(), R_OK) == 0;
+#endif
+}
+
+#ifdef _WIN32
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        signal_handler(SIGINT);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 } // namespace
 
@@ -155,12 +197,22 @@ int main(int argc, char ** argv) {
         usage();
         return 2;
     }
-    if (engine_exe.find('/') == std::string::npos) {
-        const std::string beside = self_dir() + "/" + engine_exe;
-        if (file_exists(beside)) {
-            engine_exe = beside;
+    if (engine_exe.find('/') == std::string::npos && engine_exe.find('\\') == std::string::npos) {
+        const std::filesystem::path base = std::filesystem::path(self_dir()) / engine_exe;
+        if (file_exists(base.string())) {
+            engine_exe = base.string();
         }
+#ifdef _WIN32
+        else if (file_exists(base.string() + ".exe")) {
+            engine_exe = base.string() + ".exe";
+        }
+#endif
     }
+#ifdef _WIN32
+    if (!file_exists(engine_exe) && file_exists(engine_exe + ".exe")) {
+        engine_exe += ".exe";
+    }
+#endif
     if (!file_exists(engine_exe)) {
         std::fprintf(stderr, "unbiased-strata: engine not found or not executable: %s\n", engine_exe.c_str());
         return 2;
@@ -191,7 +243,7 @@ int main(int argc, char ** argv) {
     strata_context ctx_server;
     ctx_server.set_picture_cache((size_t) picture_cache, (size_t) 1 << 30);
     if (!swap_worker.empty()) {
-        if (params.mmproj.path.empty() || swap_vocab.empty() || !file_exists(swap_worker) || ::access(swap_vocab.c_str(), R_OK) != 0 ||
+        if (params.mmproj.path.empty() || swap_vocab.empty() || !file_exists(swap_worker) || !file_readable(swap_vocab) ||
             swap_mib < 256 || swap_idle < 1) {
             std::fprintf(stderr, "unbiased-strata: --mmproj-swap needs --mmproj, an executable worker, --mmproj-swap-vocab FILE, "
                                  "--mmproj-swap-mib >= 256 and --mmproj-swap-idle >= 1\n");
@@ -241,12 +293,18 @@ int main(int argc, char ** argv) {
     ctx_http.is_ready.store(true);
     SRV_INF("listening on %s, context %lld tokens\n", ctx_http.listening_address.c_str(), ctx_server.n_ctx());
 
+#ifdef _WIN32
+    std::signal(SIGINT,  signal_handler);
+    std::signal(SIGTERM, signal_handler);
+    ::SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
     struct sigaction sigint_action;
     sigint_action.sa_handler = signal_handler;
     sigemptyset(&sigint_action.sa_mask);
     sigint_action.sa_flags = 0;
     sigaction(SIGINT,  &sigint_action, NULL);
     sigaction(SIGTERM, &sigint_action, NULL);
+#endif
 
     // the engine's exit ends this process too, with a non-zero code, so a unit with Restart=on-failure brings both
     // back. A replacement engine is not forked from this multithreaded process (UnbiasedStrata 1 main.cpp:873).
