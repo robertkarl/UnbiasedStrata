@@ -2274,6 +2274,11 @@ if(STRATA_FRONTEND AND STRATA_NATIVE_EXPERTS)
              LLAMA_USE_PREBUILT_UI LLAMA_OPENSSL LLAMA_LLGUIDANCE LLAMA_ALL_WARNINGS LLAMA_CURL)
     set(${_o} OFF CACHE BOOL "" FORCE)
   endforeach()
+  # MSVC reports __cplusplus == 199711L unless /Zc:__cplusplus is set, which causes llama-chat.cpp's
+  # C++20 u8-literal guard (LU8) to take the C++17 branch and fail to compile under C++20.
+  if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>)
+  endif()
   add_subdirectory(${STRATA_GGML_DIR} ${CMAKE_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
 
   # Qwen4 shares Qwen3.5's split but permits a direct vocabulary hit before BPE.

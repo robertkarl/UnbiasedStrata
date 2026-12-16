@@ -89,6 +89,19 @@ make test
 make build CUDA_ARCHS=89                                        # 6m40 on 16 cores, 557 MB, 0 warnings
 ```
 
+Windows — Visual Studio 2022+ (C++ workload), CUDA 12.x / 13.x, Python 3 (PowerShell):
+
+```powershell
+git clone https://github.com/robertkarl/UnbiasedStrata; Set-Location UnbiasedStrata
+git submodule update --init
+.\make.ps1 test                    # front end + unit tests + e2e.py against fake engine; no GPU needed
+.\make.ps1 build -CudaArchs 86     # build\bin\{strata,strata-poly,strata-dsv41,unbiased-strata}.exe, strata_kq.dll
+```
+
+`make.ps1` uses the Makefile's CMake flags with Ninja, auto-probes the newest MSVC toolset accepted by `nvcc`, and
+links the shared CUDA runtime beside `build\bin`. The front end launches the engine with `CreateProcessW` inside a
+kill-on-close Job Object so a crashed or terminated server never orphans an engine process.
+
 ## Run
 
 ```

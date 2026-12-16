@@ -17,8 +17,9 @@ Environment variables choose the answers, so one script covers the cases:
   FAKE_PROMPT_N   if set, lie about the prompt size in DONE (mismatch test)
 """
 import os
-import select
+import queue
 import sys
+import threading
 import time
 
 out = sys.stdout
@@ -36,31 +37,44 @@ say("READY %s%s" % (env("FAKE_CONTEXT", "4096"), "" if env("FAKE_NO_STOP") else 
 first = True
 pending = []  # lines read while checking for STOP that are not STOP/QUIT
 
+# Read stdin on a daemon thread so non-blocking STOP checks work identically on Windows pipes and POSIX.
+_stdin_q = queue.Queue()
+
+
+def _reader():
+    for line in sys.stdin:
+        _stdin_q.put(line.rstrip("\r\n"))
+    _stdin_q.put(None)
+
+
+threading.Thread(target=_reader, daemon=True).start()
+
 
 def readline():
     if pending:
         return pending.pop(0)
-    line = sys.stdin.readline()
-    if line == "":
-        sys.exit(0)
-    return line.rstrip("\n")
+    item = _stdin_q.get()
+    if item is None:
+        os._exit(0)
+    return item
 
 
 def stop_requested():
     """Consume what is readable now; True if a STOP was among it."""
     stop = False
-    while select.select([sys.stdin], [], [], 0)[0]:
-        line = sys.stdin.readline()
-        if line == "":
-            sys.exit(0)
-        line = line.rstrip("\n")
-        if line == "STOP":
+    while True:
+        try:
+            item = _stdin_q.get_nowait()
+        except queue.Empty:
+            return stop
+        if item is None:
+            os._exit(0)
+        if item == "STOP":
             stop = True
-        elif line == "QUIT":
-            sys.exit(0)
+        elif item == "QUIT":
+            os._exit(0)
         else:
-            pending.append(line)
-    return stop
+            pending.append(item)
 
 
 while True:

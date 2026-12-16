@@ -28,11 +28,23 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -72,6 +84,58 @@ void usage() {
         "      -- --model Qwen3.6-35B-A3B-UD-Q3_K_M.gguf --max-context 32768\n");
 }
 
+#ifdef _WIN32
+std::wstring widen_utf8(const std::string & s) {
+    if (s.empty()) return std::wstring();
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t) n, L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), &w[0], n);
+    return w;
+}
+
+std::string self_dir() {
+    std::vector<wchar_t> wbuf(32768);
+    const DWORD n = ::GetModuleFileNameW(nullptr, wbuf.data(), (DWORD) wbuf.size());
+    if (n == 0 || n >= wbuf.size()) {
+        return ".";
+    }
+    const int m = ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), (int) n, nullptr, 0, nullptr, nullptr);
+    if (m <= 0) {
+        return ".";
+    }
+    std::string p((size_t) m, '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), (int) n, &p[0], m, nullptr, nullptr);
+    const size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? "." : p.substr(0, slash);
+}
+
+bool file_exists(const std::string & p) {
+    const std::wstring w = widen_utf8(p);
+    if (w.empty()) return false;
+    const DWORD attr = ::GetFileAttributesW(w.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool file_readable(const std::string & p) {
+    const std::wstring w = widen_utf8(p);
+    return !w.empty() && ::_waccess(w.c_str(), 4) == 0;
+}
+
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            signal_handler(SIGINT);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#else
 std::string self_dir() {
 #ifdef __APPLE__
     uint32_t size = 0;
@@ -95,6 +159,11 @@ std::string self_dir() {
 bool file_exists(const std::string & p) {
     return ::access(p.c_str(), X_OK) == 0;
 }
+
+bool file_readable(const std::string & p) {
+    return ::access(p.c_str(), R_OK) == 0;
+}
+#endif
 
 } // namespace
 
@@ -155,12 +224,28 @@ int main(int argc, char ** argv) {
         usage();
         return 2;
     }
-    if (engine_exe.find('/') == std::string::npos) {
-        const std::string beside = self_dir() + "/" + engine_exe;
+    if (engine_exe.find_first_of("/\\:") == std::string::npos) {
+        const std::string sep =
+#ifdef _WIN32
+            "\\";
+#else
+            "/";
+#endif
+        const std::string beside = self_dir() + sep + engine_exe;
         if (file_exists(beside)) {
             engine_exe = beside;
         }
+#ifdef _WIN32
+        else if (file_exists(beside + ".exe")) {
+            engine_exe = beside + ".exe";
+        }
+#endif
     }
+#ifdef _WIN32
+    if (!file_exists(engine_exe) && file_exists(engine_exe + ".exe")) {
+        engine_exe += ".exe";
+    }
+#endif
     if (!file_exists(engine_exe)) {
         std::fprintf(stderr, "unbiased-strata: engine not found or not executable: %s\n", engine_exe.c_str());
         return 2;
@@ -191,7 +276,7 @@ int main(int argc, char ** argv) {
     strata_context ctx_server;
     ctx_server.set_picture_cache((size_t) picture_cache, (size_t) 1 << 30);
     if (!swap_worker.empty()) {
-        if (params.mmproj.path.empty() || swap_vocab.empty() || !file_exists(swap_worker) || ::access(swap_vocab.c_str(), R_OK) != 0 ||
+        if (params.mmproj.path.empty() || swap_vocab.empty() || !file_exists(swap_worker) || !file_readable(swap_vocab) ||
             swap_mib < 256 || swap_idle < 1) {
             std::fprintf(stderr, "unbiased-strata: --mmproj-swap needs --mmproj, an executable worker, --mmproj-swap-vocab FILE, "
                                  "--mmproj-swap-mib >= 256 and --mmproj-swap-idle >= 1\n");
@@ -241,12 +326,18 @@ int main(int argc, char ** argv) {
     ctx_http.is_ready.store(true);
     SRV_INF("listening on %s, context %lld tokens\n", ctx_http.listening_address.c_str(), ctx_server.n_ctx());
 
+#ifdef _WIN32
+    std::signal(SIGINT,  signal_handler);
+    std::signal(SIGTERM, signal_handler);
+    ::SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
     struct sigaction sigint_action;
     sigint_action.sa_handler = signal_handler;
     sigemptyset(&sigint_action.sa_mask);
     sigint_action.sa_flags = 0;
     sigaction(SIGINT,  &sigint_action, NULL);
     sigaction(SIGTERM, &sigint_action, NULL);
+#endif
 
     // the engine's exit ends this process too, with a non-zero code, so a unit with Restart=on-failure brings both
     // back. A replacement engine is not forked from this multithreaded process (UnbiasedStrata 1 main.cpp:873).

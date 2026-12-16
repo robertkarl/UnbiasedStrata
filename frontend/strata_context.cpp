@@ -39,14 +39,70 @@
 #include <set>
 #include <chrono>
 #include <thread>
+#include <atomic>
 #include <deque>
 #include <map>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
 #include <unistd.h>
+#endif
 
 using strata_frontend::Engine;
 using strata_frontend::EngineLine;
 
 namespace {
+
+static void remove_file_quiet(const std::string & path) {
+    if (!path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+}
+
+static std::FILE * open_unique_temp_file(const char * prefix, std::string & out_path) {
+#ifdef _WIN32
+    static std::atomic<uint64_t> seq{0};
+    const int pid = ::_getpid();
+    const auto base = std::filesystem::temp_directory_path();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+        const std::string cand =
+            (base / (std::string(prefix) + std::to_string(pid) + "-" + std::to_string(id) + ".tmp")).string();
+        const int fd = ::_open(cand.c_str(), _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) {
+            std::FILE * f = ::_fdopen(fd, "wb");
+            if (f == nullptr) {
+                ::_close(fd);
+                remove_file_quiet(cand);
+                return nullptr;
+            }
+            out_path = cand;
+            return f;
+        }
+    }
+    return nullptr;
+#else
+    std::string tmpl = std::string("/tmp/") + prefix + "XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    const int fd = ::mkstemp(buf.data());
+    if (fd < 0) {
+        return nullptr;
+    }
+    std::FILE * f = ::fdopen(fd, "wb");
+    if (f == nullptr) {
+        ::close(fd);
+        remove_file_quiet(buf.data());
+        return nullptr;
+    }
+    out_path = buf.data();
+    return f;
+#endif
+}
 
 // Hy4's template accepts three effort strings (Strata terminal/serve/hy4_dialect.py).
 std::string hy4_effort(const std::string & effort) {
@@ -89,9 +145,7 @@ struct Slot {
     bool active() const { return task != nullptr; }
 
     void release() {
-        if (!images_path.empty()) {
-            ::unlink(images_path.c_str());
-        }
+        remove_file_quiet(images_path);
         *this = Slot{};
     }
 
@@ -597,18 +651,13 @@ struct strata_context_impl {
 
     // the request's pictures file (slot.images_path, unlinked when the slot is released)
     std::FILE * open_pictures_file(std::string & err) {
-        char name[] = "/tmp/unbiased-strata-pictures-XXXXXX";
-        const int fd = ::mkstemp(name);
-        if (fd < 0) {
+        std::string path;
+        std::FILE * f = open_unique_temp_file("unbiased-strata-pictures-", path);
+        if (f == nullptr) {
             err = "cannot create the pictures file";
             return nullptr;
         }
-        slot.images_path = name;
-        std::FILE * f = ::fdopen(fd, "wb");
-        if (f == nullptr) {
-            ::close(fd);
-            err = "cannot open the pictures file";
-        }
+        slot.images_path = path;
         return f;
     }
 
@@ -804,19 +853,18 @@ struct strata_context_impl {
         if (!swap_up(err)) {
             return false;
         }
-        char name[] = "/tmp/unbiased-strata-picture-XXXXXX";
-        const int fd = ::mkstemp(name);
-        if (fd < 0) {
+        std::string name;
+        std::FILE * f = open_unique_temp_file("unbiased-strata-picture-", name);
+        if (f == nullptr) {
             err = "cannot create the picture file";
             return false;
         }
-        std::FILE * f = ::fdopen(fd, "wb");
-        const bool wrote = f != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-        if (f != nullptr) { std::fclose(f); } else { ::close(fd); }
-        const std::string rows_name = std::string(name) + ".rows";
+        const bool wrote = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        std::fclose(f);
+        const std::string rows_name = name + ".rows";
         std::string reply;
         bool ok = wrote && worker->command(std::string("ENC ") + name + " " + rows_name, "OK", reply, err, 120000);
-        ::unlink(name);
+        remove_file_quiet(name);
         if (!wrote) {
             err = "cannot write the picture file";
         }
@@ -838,7 +886,7 @@ struct strata_context_impl {
                 err = "cannot read the GPU encoder's rows";
             }
         }
-        ::unlink(rows_name.c_str());
+        remove_file_quiet(rows_name);
         swap_last_ms = Engine::now_ms();
         if (!ok) {
             return false;
