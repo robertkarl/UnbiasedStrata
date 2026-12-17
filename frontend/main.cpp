@@ -75,6 +75,8 @@ void usage() {
         "  --mmproj-swap-vocab F  a GGUF of the model whose vocabulary the worker's llama.cpp reads\n"
         "  --mmproj-swap-mib N    the VRAM the cache gives up (default 1280)\n"
         "  --mmproj-swap-idle S   seconds without a picture before the cache takes it back (default 120)\n"
+        "  --image-max-tokens N   the most rows a picture becomes (default 4096 on the CPU, 1024 with --mmproj-gpu,\n"
+        "                         300 with --mmproj-swap); fewer encode faster and lose small text\n"
         "  --picture-cache N      keep the encoded rows of the last N pictures (default 64, up to 1 GiB) so a chat\n"
         "                         that resends its pictures every turn encodes each once; 0 turns it off\n"
         "  --                     everything after it is passed to the engine; --serve is added\n"
