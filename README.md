@@ -127,8 +127,10 @@ build/bin/unbiased-strata --engine build/bin/strata-poly \
 With pictures, add `--mmproj /models/mmproj-F16.gguf` (the projector from the same `-MTP` repository) and
 `--threads N` for the encoder before the `--`. The front end checks the projector's width against the model's at
 start, encodes each picture with llama.cpp's mtmd and hands the rows to the engine over upstream's `GENI`
-protocol. A picture is at most 300 rows by default (upstream's installer's CPU setting; `--image-max-tokens`
-changes it), which read a 1920x1080 dashboard correctly in 15 s of encoding on a Ryzen 7 1700.
+protocol. A picture is at most 4096 rows by default on the CPU encoder (llama.cpp's ceiling for Qwen-VL), 1024 with
+`--mmproj-gpu` and 300 with `--mmproj-swap`; `--image-max-tokens N` changes it. More rows keep small text readable
+and take longer to encode: a 1920x1080 screenshot is 2040 rows uncapped (146 s on a Ryzen 7 1700) and 276 rows at
+`--image-max-tokens 300` (15 s there, enough for a dashboard's large text, not for small print).
 Flash-Next through `strata` takes the same `--mmproj` (its own BF16 projector) and also needs `--vision` after the
 `--`, or the engine refuses the rows ("this engine was started without --vision"); checked on the 4090, 2026-10-20.
 

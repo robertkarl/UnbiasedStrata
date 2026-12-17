@@ -83,8 +83,9 @@ Recorded here because a client written for one of the two may notice.
 - **Pictures are encoded in the front end** (`--mmproj FILE`, commit 71886db0 and after): llama.cpp's mtmd runs the
   projector and the front end writes upstream's `SVE1` record file and sends `GENI … image_pad=<id> <file>`, the
   protocol upstream's Python server spoke to `strata-vision`. Projector width is checked against the model's
-  embedding width at start. The default row budget is upstream's installer's (300 on the CPU, 1024 on the GPU;
-  `--image-max-tokens` overrides). The encoder runs on the CPU: the front end's ggml is built without CUDA, and
+  embedding width at start. The default row budget is 4096 on the CPU (llama.cpp's Qwen-VL ceiling, not upstream's
+  installer's 300, which lost a screenshot's small text), upstream's installer's 1024 on the GPU and 300 with
+  `--mmproj-swap` (`--image-max-tokens` overrides). The encoder runs on the CPU: the front end's ggml is built without CUDA, and
   `--mmproj-gpu` is refused when ggml has no GPU device (17e27213). Measured in
   2026-10-18 on the A6000 (record in history at 7551f138).
 - **`--sse-ping-interval`** is llama-server's (default 30 s); the measured Flash-Next runs used 10.

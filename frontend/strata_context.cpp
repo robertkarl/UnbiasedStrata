@@ -592,10 +592,13 @@ struct strata_context_impl {
         cp.warmup        = p.mmproj_use_gpu; // on the card, allocate the work buffers now, not at the first picture
         cp.n_threads     = p.cpuparams.n_threads > 0 ? p.cpuparams.n_threads
                                                      : std::max(1u, std::thread::hardware_concurrency() / 2);
-        // the picture's row budget: upstream's installer gave the CPU encoder 300 tokens and the GPU one 1024
-        // (setup.py VISION); the encoder's attention is quadratic in it (a 1920x1080 screenshot uncapped is 2040
-        // rows: 146 s on a Ryzen 7 1700). --image-max-tokens overrides.
-        cp.image_max_tokens = p.image_max_tokens > 0 ? p.image_max_tokens : (p.mmproj_use_gpu ? 1024 : 300);
+        // the picture's row budget. The CPU encoder takes llama.cpp's own ceiling for Qwen-VL, 4096: at upstream's
+        // installer's 300 (setup.py VISION) a 1920x1080 screenshot became a 23x12 grid and its small text was lost.
+        // The cost is encode time, once per new picture (uncapped, that screenshot is 2040 rows: 146 s on a Ryzen 7
+        // 1700). The GPU encoder keeps the installer's 1024 and --mmproj-swap its 300: their VRAM was sized for
+        // those. --image-max-tokens overrides.
+        const int default_max_tokens = p.mmproj_use_gpu ? 1024 : !swap_worker.empty() ? 300 : 4096;
+        cp.image_max_tokens = p.image_max_tokens > 0 ? p.image_max_tokens : default_max_tokens;
         if (p.image_min_tokens > 0) {
             cp.image_min_tokens = p.image_min_tokens;
         }
