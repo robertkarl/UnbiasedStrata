@@ -15,11 +15,17 @@ CHONK_CTX ?= 8192
 # Measured on a 12-vCPU 3090 Ti host. Leave other machines on auto threads.
 CHONK_MARGIN ?= $(if $(filter 3090ti,$(CHONK_GPU)),768,1536)
 CHONK_THREADS ?= $(if $(filter 3090ti,$(CHONK_GPU)),-t 10 -tb 12 -ub 384)
+# Fixed placement measured with Nano IQ2_S, one slot and a dedicated 24 GiB card.
+# This cache contains weights only. A miss uploads the selected expert.
+CHONK_PLACEMENT ?= fit
+CHONK_PLACE_fit = --fit on --fit-target $(CHONK_MARGIN)
+CHONK_PLACE_cache = --fit off -ngl all -ncmoe 13 --moe-cache-mib 2048
 CHONK_PORT ?= 8080
 CHONK_TEMPLATE := third_party/nemochonk/models/templates/mistralai-NemoChonk-Nano-95B-A7B-Preview.jinja
 
 .PHONY: nemochonk test-nemochonk run-nemochonk check-nemochonk
 check-nemochonk:
+	@test -n "$(CHONK_PLACE_$(CHONK_PLACEMENT))" || { echo "Use CHONK_PLACEMENT=fit or cache"; exit 2; }
 	@test -n "$(filter auto cpu metal,$(CHONK_GPU))$(CHONK_ARCH)" || { echo "Unknown CHONK_GPU=$(CHONK_GPU)"; exit 2; }
 	@test -z "$(CHONK_ARCH)" || test "$(CHONK_CUDA)" = ON || { echo "CUDA required for $(CHONK_GPU)"; exit 2; }
 	@test "$(CHONK_METAL)" != ON || test "$$(uname -s)" = Darwin || { echo "Metal requires Darwin"; exit 2; }
@@ -44,12 +50,11 @@ nemochonk: check-nemochonk frontend
 test-nemochonk: nemochonk
 	python3 frontend/tests/nemochonk.py $(BUILD_DIR)-frontend/bin/unbiased-strata
 
-# Leave GPU layer count and tensor placement unset so fit can move experts
-# to the host according to actually free memory, including on a display GPU.
+# Automatic fitting remains the default on shared and display GPUs.
 run-nemochonk: nemochonk
 	@test -f "$(MODEL)" || { echo "Set MODEL to the local GGUF (first shard for a split model)"; exit 2; }
 	$(BUILD_DIR)-frontend/bin/unbiased-strata --engine strata-nemochonk -m "$(MODEL)" \
-	    --chat-template-file $(CHONK_TEMPLATE) -np 1 -c $(CHONK_CTX) --fit on --fit-target $(CHONK_MARGIN) \
+	    --chat-template-file $(CHONK_TEMPLATE) -np 1 -c $(CHONK_CTX) $(CHONK_PLACE_$(CHONK_PLACEMENT)) \
 	    $(CHONK_THREADS) --host 127.0.0.1 --port $(CHONK_PORT)
 
 # The ggml comparison instantiates the same baseline CUDA kernel as the

@@ -1,0 +1,40 @@
+{
+  "host": "gpu-host",
+  "title": "NemoChonk Nano IQ2_S on the RTX 3090 Ti",
+  "prompt_file": "documentation-4096.txt",
+  "body_start": "Source excerpt:\n",
+  "body_end": "\nGive a detailed answer grounded in the excerpt.",
+  "prompt_tokens": 327,
+  "warmup_tokens": 16,
+  "trailer_tokens": 8,
+  "settle_s": 1,
+  "gap_s": 1,
+  "profiler": "nsys",
+  "profiler_args": ["--cuda-graph-trace=node"],
+  "captures": [
+    {
+      "name": "decode", "prompt_tokens": 327, "n_predict": 96, "reps": 1,
+      "window": "decode", "ignore_eos": true,
+      "title": "NemoChonk Nano IQ2_S  /  Decode",
+      "subtitle": "RTX 3090 Ti    ·    Real time, aligned at the end of prefill    ·    Nsight Systems, CUDA graph nodes traced"
+    },
+    {
+      "name": "prefill", "prompt_tokens": 3072, "n_predict": 1, "reps": 1,
+      "window": "request",
+      "title": "NemoChonk Nano IQ2_S  /  Prefill",
+      "subtitle": "RTX 3090 Ti    ·    Real time, aligned at request submission    ·    Nsight Systems, CUDA graph nodes traced"
+    }
+  ],
+  "engines": [
+    {
+      "name": "baseline", "label": "3090 Ti preset", "sublabel": "10 threads / fit 768 MiB",
+      "port": 18087,
+      "cmd": "$HOME/UnbiasedStrata/build-frontend/bin/unbiased-strata --engine strata-nemochonk -m $HOME/models/nano.gguf --chat-template-file $HOME/UnbiasedStrata/third_party/nemochonk/models/templates/mistralai-NemoChonk-Nano-95B-A7B-Preview.jinja -np 1 -c 8192 --host 127.0.0.1 --port {port} --fit on --fit-target 768 -t 10 -tb 12 -ub 384"
+    },
+    {
+      "name": "cached", "label": "Expert cache", "sublabel": "13 layers / 2048 MiB",
+      "port": 18087,
+      "cmd": "$HOME/UnbiasedStrata/build-frontend/bin/unbiased-strata --engine strata-nemochonk -m $HOME/models/nano.gguf --chat-template-file $HOME/UnbiasedStrata/third_party/nemochonk/models/templates/mistralai-NemoChonk-Nano-95B-A7B-Preview.jinja -np 1 -c 8192 --host 127.0.0.1 --port {port} --fit off -ngl all -ncmoe 13 --moe-cache-mib 2048 -t 10 -tb 12 -ub 384"
+    }
+  ]
+}

@@ -13,6 +13,17 @@ import time
 from urllib.request import Request, urlopen
 
 
+# Run once each, in order, so a persistent expert cache sees topic changes.
+MIXED = [
+    "Describe how a tide pool changes from dawn to dusk. Include three animals and their adaptations.",
+    "Write Python code to merge two sorted iterators lazily, including tests for duplicates and empty inputs.",
+    "Explique en français pourquoi le ciel paraît bleu le jour et rouge au coucher du soleil.",
+    "Derive the sum of the first n squares using a telescoping series. Show each algebraic step.",
+    "Draft a letter from a railway engineer in 1890 to a friend about opening a mountain tunnel.",
+    "Give a recipe for sourdough bread with a timeline for a kitchen at 18 degrees Celsius.",
+]
+
+
 def run(args):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -62,7 +73,7 @@ def run(args):
                 raise ValueError("chat arithmetic check failed")
             prompt = "A red kite flies above a quiet harbor. " * 32 + "Continue this story in English:"
             rows = []
-            for _ in range(args.repeat):
+            for prompt in MIXED if args.mixed else [prompt] * args.repeat:
                 result = completion(prompt, 64)
                 t = result["timings"]
                 if t["cache_n"] or t["predicted_n"] != 64:
@@ -99,7 +110,9 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--binary", default="build-frontend/bin/unbiased-strata")
-    p.add_argument("--repeat", type=int, default=3)
+    workload = p.add_mutually_exclusive_group()
+    workload.add_argument("--repeat", type=int, default=3)
+    workload.add_argument("--mixed", action="store_true", help="six distinct prompts in one server session")
     p.add_argument("--long", action="store_true")
     p.add_argument("model")
     p.add_argument("flags", nargs=argparse.REMAINDER)

@@ -69,3 +69,45 @@ We ran the same SM 86 server binary on a second Linux VM, exposing one GPU at a 
 | RTX 4090 | 20,878 | 703.97 | 41.16 | 27.98–44.38 |
 
 Both logs reported 41/41 layers offloaded. The 4090 still used host memory for expert tensors. Its wide timing range and the different host and placement settings limit comparisons with the tuned 3090 Ti. The 4090 run verifies Ada execution with the portable build. We did not measure a native SM 89 build or test Blackwell hardware.
+
+### Expert cache on the 3090 Ti
+
+The next pass uses the pinned server's existing GPU expert cache. It leaves the first 13 layers' expert banks in host memory and uploads the selected weights on a miss. All ten selected experts still run. No tail skipping, routing changes, speculative decoding or prompt reuse. The 2,048 MiB cache left 811 MiB free at exit with IQ2_S and 8,192 context. Fixed placement can run out of memory on a busy GPU, so the default still fits to available VRAM.
+
+```sh
+make run-nemochonk CHONK_GPU=3090ti CHONK_PLACEMENT=cache MODEL="$MODEL"
+# Benchmark with the interactive server stopped.
+python3 bench/nemochonk/run.py --mixed "$MODEL" --fit on --fit-target 768 -t 10 -tb 12 -ub 384
+python3 bench/nemochonk/run.py --mixed "$MODEL" --fit off -ngl all -ncmoe 13 --moe-cache-mib 2048 -t 10 -tb 12 -ub 384
+```
+
+The six different prompts ran in order once per configuration, with a fresh server per configuration. Each generated 64 tokens. All six pairs had identical token ID digests. The short warmup varied in wording after “Paris”. The cache also passed arithmetic and 2,421-token retrieval. The server warned at shutdown that the CUDA compute buffer grew from 1,244.63 to 1,248.01 MiB.
+
+| Unprofiled median | 3090 Ti fit | Expert cache |
+|---|---:|---:|
+| Six different prompts, decode tok/s | 53.42 | 84.52 |
+| 327-token documentation excerpt, 96-token decode tok/s | 53.83 | 69.01 |
+| Same excerpt, entire request in seconds | 2.335 | 2.167 |
+| 3,072-token documentation prefill in seconds | 4.331 | 6.736 |
+
+The documentation test ran three times per configuration with the same input tokens, prefix reuse disabled. The cache favors decode-heavy workloads. On the fixed kite prompt the first cached decode reached 83.76 tok/s and the five-run median was 95.18 tok/s. Repeated prompts can benefit from expert locality even with the prompt cache disabled.
+
+#### Nsight Systems timelines
+
+[3090ti.json](3090ti.json) is a spec for Regina's `scripts/prefill_timeline/prefill_timeline.py` (checkout `7aeb052f`). Set the SSH host and remote paths in both commands and use Nsight Systems CLI 2026.6.1 on the remote PATH or set `profiler_path`. The Debian 2023.4 importer failed with “Wrong event order” on this CUDA trace. Run from the Mac with Swift and ffmpeg.
+
+```sh
+python3 ../regina/scripts/prefill_timeline/prefill_timeline.py run bench/nemochonk/3090ti.json --out "$HOME/Movies/NemoChonk-3090Ti"
+```
+
+The videos use one request per phase with a fresh nonce, graph node tracing and Linux thread CPU samples. The traced decode window spent 1.161 of 1.941 s idle with fit and 0.393 of 1.540 s idle with the cache. Host-to-device copies rose from 0.02 to 4.40 GB during decode and from 19.85 to 39.73 GB during prefill. To reproduce the unprofiled documentation comparison, set `nonce_after` to a string absent from the prompt, use three reps in each capture, set `gap_s` to 0.25 and `trailer_tokens` to zero, then run with `--profiler none` in a separate output directory.
+
+A separate 2 kHz GA10x hardware-counter capture with CUDA tracing disabled measured the fixed kite prompt. Median of three decode-window means, using server prompt time from client submission as the phase boundary. CPU is server thread time divided by wall time from Linux schedstat. GR Active measures graphics engine activity and differs from SM utilization.
+
+| Decode metric | 3090 Ti fit | Expert cache |
+|---|---:|---:|
+| GR Active | 41.96% | 80.70% |
+| SM Active | 27.09% | 52.65% |
+| PCIe RX throughput | 0.65% | 5.85% |
+| PCIe TX throughput | 1.39% | 2.06% |
+| CPU cores | 9.24 | 1.00 |

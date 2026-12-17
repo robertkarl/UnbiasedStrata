@@ -25,7 +25,15 @@ The launcher replaces itself with the pinned server before loading a vocabulary.
 
 These targets follow [NVIDIA's compute capability table](https://developer.nvidia.com/cuda/gpus). The Blackwell preset is for RTX cards. B200 and GB10 have different targets. Use `make check-nemochonk CHONK_GPU=4090` to check the compiler, or `make nemochonk CHONK_GPU=ampere-ada` to build without launching. On a multi-GPU machine, set `CUDA_VISIBLE_DEVICES` to the desired GPU UUID from `nvidia-smi -L` before launching. To choose the host compiler on Linux, use e.g. `HOSTCXX=/usr/bin/g++-13`.
 
-The run target leaves layer placement to the pinned server's `--fit on` with a target of 1,536 MiB of headroom, adjustable with `CHONK_MARGIN`. The `3090ti` preset uses a 768 MiB target, 10 decode threads, 12 prompt threads and a microbatch of 384 based on the [12-vCPU benchmark](../bench/nemochonk/README.md). Set `CHONK_THREADS=` to restore the server's thread and batch defaults. The custom CUDA kernel is opt-in via `CHONK_GDP=8`, `16` or `32`. The fitter estimates available device memory, can place experts on the CPU and may reduce GPU layers. Actual host and device memory depend on the quantization, context size and other workloads. A 24 GiB card needs host memory for the tested IQ2_S file. A 48 GiB A6000 has room for that file, but the original MXFP4 weights can still require offloading.
+By default the run target leaves layer placement to the pinned server's `--fit on` with a target of 1,536 MiB of headroom, adjustable with `CHONK_MARGIN`. The `3090ti` preset uses a 768 MiB target, 10 decode threads, 12 prompt threads and a microbatch of 384 based on the [12-vCPU benchmark](../bench/nemochonk/README.md). Set `CHONK_THREADS=` to restore the server's thread and batch defaults. The custom CUDA kernel is opt-in via `CHONK_GDP=8`, `16` or `32`. The fitter estimates available device memory, can place experts on the CPU and may reduce GPU layers. Actual host and device memory depend on the quantization, context size and other workloads. A 24 GiB card needs host memory for the tested IQ2_S file. A 48 GiB A6000 has room for that file, but the original MXFP4 weights can still require offloading.
+
+For a dedicated RTX 3090 Ti with the tested **IQ2_S** quantization, use the [expert cache preset](../bench/nemochonk/README.md#expert-cache-on-the-3090-ti) for decode-heavy work.
+
+```sh
+make run-nemochonk CHONK_GPU=3090ti CHONK_PLACEMENT=cache MODEL="$MODEL"
+```
+
+This disables automatic fitting and ignores `CHONK_MARGIN`. It puts the first 13 layers' routed experts on the host and uses 2 GiB of GPU memory to cache their weights. The GPU runs all selected experts, uploading weights on misses. It left about 811 MiB free on the test card. Use the default `CHONK_PLACEMENT=fit` for a shared card, other quantizations or long prefill workloads.
 
 ### Weights
 
