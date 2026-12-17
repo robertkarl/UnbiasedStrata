@@ -9,6 +9,7 @@
 // as they are; `--serve` is added. The engine's READY line gives the context size.
 
 #include "strata_context.hpp"
+#include "nemochonk.hpp"
 
 #include "arg.h"
 #include "common.h"
@@ -46,6 +47,7 @@ void signal_handler(int signal) {
 
 void usage() {
     std::fprintf(stderr,
+        "usage: unbiased-strata --engine strata-nemochonk -m model.gguf [llama-server options]\n"
         "usage: unbiased-strata --engine <strata|strata-poly|path> -m <model.gguf> [llama-server options] -- <engine options>\n"
         "\n"
         "  --engine PATH          the engine binary; a bare name is looked up beside this program\n"
@@ -124,6 +126,13 @@ int main(int argc, char ** argv) {
             continue;
         }
         llama_argv.push_back(argv[i]);
+    }
+    if (engine_exe == "strata-nemochonk") {
+        if (!engine_args.empty() || mmproj_gpu || picture_cache != 64) {
+            std::fprintf(stderr, "strata-nemochonk takes server options directly, without -- or Strata image flags\n");
+            return 2;
+        }
+        return strata_frontend::launch_nemochonk(self_dir(), llama_argv);
     }
     if (engine_exe.empty()) {
         usage();

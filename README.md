@@ -51,6 +51,9 @@ make build                           # build/bin/{strata,strata-poly,strata-dsv4
 make test                            # the front end against a fake engine; no GPU, no model
 ```
 
+For [NemoChonk Nano Preview](docs/NEMOCHONK.md), use `make nemochonk` to build the optional server
+and `make test-nemochonk` to exercise it with a small synthetic model.
+
 ## Box setup — CliffsNotes
 
 Guest, both cards:

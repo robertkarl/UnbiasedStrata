@@ -82,3 +82,5 @@ test: frontend
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+include cmake/nemochonk.mk

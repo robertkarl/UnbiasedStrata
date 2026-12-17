@@ -3,3 +3,8 @@
 	url = https://github.com/robertkarl/llama.cpp.git
 	branch = UnbiasedStrata
 	shallow = true
+[submodule "third_party/nemochonk"]
+	path = third_party/nemochonk
+	url = https://github.com/eauchs/llama.cpp.git
+	branch = mistral5
+	shallow = true
