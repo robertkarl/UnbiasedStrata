@@ -9,14 +9,14 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 
-import numpy as np
-
 fork = Path(__file__).resolve().parents[2] / "third_party/nemochonk"
 sys.path.insert(0, str(fork / "gguf-py"))
-import gguf
 
 
 def fixture(path):
+    import numpy as np
+    import gguf
+
     # GDP + dense, sparse MQA + shortcut MoE. Keep all three streams, the
     # actual GDP state dimensions and top-10 routing. Shrink the index window.
     w = gguf.GGUFWriter(path, "nemochonk")
@@ -44,10 +44,10 @@ def fixture(path):
     w.add_indexer_key_length(128)
     w.add_indexer_top_k(32)
     w.add_ssm_conv_kernel(4)
-    w.add_ssm_group_count(2)
+    w.add_ssm_group_count(24)
     w.add_ssm_state_size(128)
-    w.add_ssm_time_step_rank(2)
-    w.add_ssm_inner_size(128)
+    w.add_ssm_time_step_rank(24)
+    w.add_ssm_inner_size(1536)
     w.add_hyper_connection_count(3)
     w.add_tokenizer_model("gpt2")
     w.add_tokenizer_pre("tekken-num3")
@@ -83,11 +83,11 @@ def fixture(path):
             for op in ("read", "write"):
                 tensor(f"blk.{i}.hc_{branch}_{op}", 3)
             tensor(f"blk.{i}.hc_{branch}_mix", 3, 3)
-        tensor(f"blk.{i}.attn_output", 128, 128)
+        tensor(f"blk.{i}.attn_output", 128, 1536 if i == 0 else 128)
     for name, shape in {
-        "attn_q": (256, 128), "attn_k": (768, 128), "attn_v": (384, 128),
-        "attn_gate": (128, 128), "ssm_conv1d": (1408, 4), "ssm_alpha": (2, 128),
-        "ssm_beta": (6, 128), "ssm_a": (2,), "ssm_dt.bias": (2,), "ssm_norm": (128,),
+        "attn_q": (3072, 128), "attn_k": (9216, 128), "attn_v": (4608, 128),
+        "attn_gate": (1536, 128), "ssm_conv1d": (16896, 4), "ssm_alpha": (24, 128),
+        "ssm_beta": (72, 128), "ssm_a": (24,), "ssm_dt.bias": (24,), "ssm_norm": (1536,),
         "ffn_up": (128, 128), "ffn_down": (128, 128),
     }.items():
         tensor("blk.0." + name, *shape)
@@ -154,7 +154,10 @@ def smoke(binary, model):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        model = Path(tmp) / "tiny.gguf"
-        fixture(model)
+        if len(sys.argv) == 3:
+            model = Path(sys.argv[2])
+        else:
+            model = Path(tmp) / "tiny.gguf"
+            fixture(model)
         smoke(sys.argv[1], model)
     print("NemoChonk smoke test passed")

@@ -6,12 +6,28 @@ Run from the repository root with a local GGUF. The optional target builds the r
 
 ```sh
 git submodule update --init third_party/llama.cpp third_party/nemochonk
-make nemochonk
-build-frontend/bin/unbiased-strata --engine strata-nemochonk \
-    -m /path/to/nano.gguf -c 8192 -np 1 --host 127.0.0.1 --port 8080
+make run-nemochonk CHONK_GPU=4090 MODEL=/path/to/nano.gguf
 ```
 
-The launcher replaces itself with the pinned server before loading a vocabulary. That server handles tokenization, inference, sampling, HTTP and streaming. Pass llama-server options directly. Omit the usual Strata `--` separator and second model path. The server has its own HTTP surface and cache policies. Poly expert residency, scheduling and protocol extensions do not apply. For limited VRAM try `--cpu-moe` with enough system RAM for the experts. This build enables CUDA when nvcc is found. Use `CHONK_CUDA=OFF` for CPU or Apple Metal. To target a specific CUDA architecture pass e.g. `CHONK_CMAKE_EXTRA=-DCMAKE_CUDA_ARCHITECTURES=89`.
+The launcher replaces itself with the pinned server before loading a vocabulary. That server handles tokenization, inference, sampling, HTTP and streaming. Pass llama-server options directly. Omit the usual Strata `--` separator and second model path. The server has its own HTTP surface and cache policies. Poly expert residency, scheduling and protocol extensions do not apply. The run target uses the pinned v15 chat template and one 8,192-token slot on loopback port 8080. Override these defaults with `CHONK_CTX` and `CHONK_PORT`.
+
+### GPU targets
+
+| CHONK_GPU | Hardware | Build target |
+|---|---|---|
+| `3090ti`, `a6000` | RTX 3090 Ti, RTX A6000 (Ampere) | SM 86 |
+| `4090`, `ada` | RTX 4090, RTX 6000 Ada | SM 89 |
+| `ampere-ada` | One binary for either generation | SM 86 and 89 |
+| `blackwell` | RTX 50 series, RTX PRO 6000 Blackwell | SM 120, CUDA 12.8 or newer |
+| `metal` | Apple Silicon | Metal |
+| `cpu` | CPU only | No CUDA or Metal |
+| `auto` | Default | CUDA when nvcc is present, Metal on Darwin |
+
+These targets follow [NVIDIA's compute capability table](https://developer.nvidia.com/cuda/gpus). The Blackwell preset is for RTX cards. B200 and GB10 have different targets. Use `make check-nemochonk CHONK_GPU=4090` to check the compiler, or `make nemochonk CHONK_GPU=ampere-ada` to build without launching. On a multi-GPU machine, set `CUDA_VISIBLE_DEVICES` to the desired GPU UUID from `nvidia-smi -L` before launching. To choose the host compiler on Linux, use e.g. `HOSTCXX=/usr/bin/g++-13`.
+
+The run target leaves layer placement to the pinned server's `--fit on` with a target of 1,536 MiB of headroom, adjustable with `CHONK_MARGIN`. The `3090ti` preset uses a 768 MiB target, 10 decode threads, 12 prompt threads and a microbatch of 384 based on the [12-vCPU benchmark](../bench/nemochonk/README.md). Set `CHONK_THREADS=` to restore the server's thread and batch defaults. The custom CUDA kernel is opt-in via `CHONK_GDP=8`, `16` or `32`. The fitter estimates available device memory, can place experts on the CPU and may reduce GPU layers. Actual host and device memory depend on the quantization, context size and other workloads. A 24 GiB card needs host memory for the tested IQ2_S file. A 48 GiB A6000 has room for that file, but the original MXFP4 weights can still require offloading.
+
+### Weights
 
 Use GGUF architecture `nemochonk` with `tekken-num3` and the v15 template. To convert the official local source directory in a Python environment with the fork's converter requirements and a v15-capable `mistral-common[image,audio]` installed, use the pinned converter. This example omits the draft head.
 
@@ -20,7 +36,7 @@ python3 third_party/nemochonk/convert_hf_to_gguf.py /path/to/checkpoint \
     --mistral-format --no-mtp --outtype bf16 --outfile nano.gguf
 ```
 
-Run `make test-nemochonk` with NumPy and the Python dependencies of the fork's gguf-py installed. Set `CHONK_TEST_NGL=99` to request GPU offload. The test builds a two-block synthetic GGUF locally, runs the real decoder with MXFP4 experts, checks digit grouping and the default reasoning template, and sends completions on both sides of a reduced sparse selection window. It checks integration only. Full checkpoint conversion, numerical parity, CUDA performance, vision, MTP and long-context behavior need separate verification.
+Run `make test-nemochonk` with NumPy and the Python dependencies of the fork's gguf-py installed. Set `CHONK_TEST_NGL=99` to request GPU offload. The test builds a two-block synthetic GGUF locally, runs the real decoder with MXFP4 experts, checks digit grouping and the default reasoning template, and sends completions on both sides of a reduced sparse selection window. It checks integration only. See [hardware measurements](../bench/nemochonk/README.md) for the full IQ2_S model. Original checkpoint conversion, reference-logit parity, vision, MTP and million-token context remain unverified.
 
 ## Future native strata-poly port
 
@@ -32,7 +48,7 @@ Reviewed the [model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7
 
 * The [pattern parser](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/common/layer_pattern.py) groups 72 sublayers into 40 blocks. There are 32 Gated DeltaProduct (GDP) mixers and 8 sparse attention mixers. Of those 40 blocks, 28 have MoE, 4 have dense FFNs and 8 have no FFN. Preserve the source indices. For instance, layer 5 owns the shortcut experts associated with the following E symbol.
 * Routed weights alone cost **44.625 GiB** assuming 28 × 512 × 2 × 768 × 4096 values at 17 bytes per 32 values in GGML MXFP4. A 24 GB card must offload. With zero cache hits, streaming all selected weights costs about 893 MiB per generated token (10/512 of that pool). Benchmark CPU computation against transfer before tuning cache policy.
-* FP32 recurrent matrices cost 24 MiB per sequence (32 × 24 × 128 × 64 floats) plus convolution history. Eight FP16 MQA caches with one 256-wide K and V per layer cost 8 KiB/token, or 256 MiB at 32,768 tokens and 8 GiB at 1,048,576. Index keys, scales, scratch, snapshots and allocator overhead are additional. Top-k bounds attention work after selection, while the indexer still needs history.
+* The pinned backend pads the state to 128 × 128 (48 MiB per sequence). Unpadded FP32 recurrent matrices would cost 24 MiB per sequence (32 × 24 × 128 × 64 floats) plus convolution history. Eight FP16 MQA caches with one 256-wide K and V per layer cost 8 KiB/token, or 256 MiB at 32,768 tokens and 8 GiB at 1,048,576. Index keys, scales, scratch, snapshots and allocator overhead are additional. Top-k bounds attention work after selection, while the indexer still needs history.
 * Measure the converted file and peak allocation before committing to a device floor. Budget roughly 120 GiB of disk for source and converted weights together, plus temporary space. Keep the [model license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) with any distribution plan. No weights need to ship in this repo.
 
 ## Implementation and acceptance gates
